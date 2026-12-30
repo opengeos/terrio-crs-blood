@@ -16,7 +16,8 @@ pub struct VerticalSpec {
     pub down: bool
 }
 
-/// Stored projection parameters used for lossless export (WKT1, WKT2, PROJJSON, PROJ4, GeoKeys).
+/// Stored projection parameters used for CRS export (WKT1, WKT2, PROJJSON, PROJ4, GeoKeys).
+/// PROJ-specific flags (`guam`, `hyperbolic`, `over`) are preserved by `to_proj4`.
 pub struct ProjParams {
     /// Latitude of origin in degrees (`+lat_0`).
     pub lat_0: f64
@@ -567,10 +568,10 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
             mk_projected(spec, ell, move .Tmerc(tm), move pp, utm_lam0(zone), 500_000.0, utm_y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "lcc" => {
-            let lat1_deg = param_f64(params, "lat_1")? ?? 0.0
+            let lat1_deg = param_f64(params, "lat_1")? ?? lat0_deg
             let lat2_deg = if param_f64(params, "lat_2")? is .Some(v) {
                 v
-            } else if params.contains("lat_0") {
+            } else if params.contains("lat_0") || params.contains("lat_1") {
                 lat1_deg
             } else {
                 0.0

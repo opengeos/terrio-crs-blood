@@ -229,8 +229,8 @@ priv fn map_wkt_method(method_raw: str) -> Option<str> {
         "equidistantconic" => .Some("eqdc")
         "hotineobliquemercator" | "hotineobliquemercatorazimuthcenter" | "hotineobliquemercatorvariantb" | "hotineobliquemercatorvarianta" | "hotineobliquemercatorazimuthnaturalorigin" | "hotineobliquemercatortwopointnaturalorigin" => .Some("omerc")
         "swissobliquecylindrical" | "hotineobliquemercatorazimuthcenterch" => .Some("somerc")
-        "krovak" | "krovaknorthorientated" => .Some("krovak")
-        "krovakmodified" | "krovakmodifiednorthorientated" => .Some("mod_krovak")
+        "krovak" | "krovaknorthorientated" | "krovaksouthorientated" => .Some("krovak")
+        "krovakmodified" | "krovakmodifiednorthorientated" | "krovakmodifiedsouthorientated" => .Some("mod_krovak")
         "cassinisoldner" => .Some("cass")
         "polyconic" | "americanpolyconic" => .Some("poly")
         "equirectangular" | "equidistantcylindrical" | "equidistantcylindricalspherical" => .Some("eqc")
@@ -769,7 +769,7 @@ priv fn parse_wkt_root_node(effective: WktNode) -> terrio_crs.Crs fails { terrio
             }
             terrio_crs.Crs {
                 name: if name.is_empty() { base.name } else { name }
-                epsg: if epsg_opt.is_some() { epsg_opt } else { base.epsg }
+                epsg: if epsg_opt.is_some() { .None } else { base.epsg }
                 vertical: vert
                 ..base
             }
@@ -842,13 +842,15 @@ priv fn parse_wkt_explicit(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.p
             if mnorm == "hotineobliquemercatorazimuthcenter" || mnorm == "hotineobliquemercatorvariantb" {
                 spec.push(" +no_uoff")
             }
+            if mnorm == "krovaksouthorientated" || mnorm == "krovakmodifiedsouthorientated" {
+                spec.push(" +czech")
+            }
             let linear_unit = find_linear_unit(node)? ?? 1.0
-            // OGC WKT1 PROJCS expresses false_easting/false_northing in the PROJCS linear unit;
-            // WKT2 PROJCRS parameters carry explicit LENGTHUNIT or default to metres.
-            let default_len_m = if node.keyword == "PROJCS" { linear_unit } else { 1.0 }
-            collect_parameters(node, proj_name, default_len_m, geog_ang_deg, mut spec)?
+            // When a PARAMETER omits an explicit LENGTHUNIT, both WKT1 and ISO 19162 WKT2 inherit
+            // the CRS linear unit from the coordinate system.
+            collect_parameters(node, proj_name, linear_unit, geog_ang_deg, mut spec)?
             if conv is .Some(cv) {
-                collect_parameters(cv, proj_name, 1.0, geog_ang_deg, mut spec)?
+                collect_parameters(cv, proj_name, linear_unit, geog_ang_deg, mut spec)?
             }
             if std.f64.abs(linear_unit - 1.0) > 1e-12 {
                 push_param(mut spec, "to_meter", linear_unit)
@@ -864,6 +866,18 @@ priv fn parse_wkt_explicit(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.p
     }
 }
 
+priv fn extract_wkt_method_raw(node: WktNode) -> Option<str> {
+    if find_child(node, "PROJECTION") is .Some(pr) {
+        return .Some(first_text(pr))
+    }
+    if find_child(node, "CONVERSION") is .Some(cv) {
+        if find_child(cv, "METHOD") is .Some(m) {
+            return .Some(first_text(m))
+        }
+    }
+    .None
+}
+
 priv fn parse_wkt_node(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError } {
     if !has_custom_towgs84(node) {
         if extract_epsg_id(node) is .Some(code) {
@@ -871,11 +885,12 @@ priv fn parse_wkt_node(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.proj.
                 if !has_explicit_wkt_def(node) {
                     return cat_crs
                 }
-                let parsed = if (try parse_wkt_explicit(node)) is .Ok(p) {
-                    p
-                } else {
-                    return cat_crs
+                if node.keyword == "PROJCS" || node.keyword == "PROJCRS" {
+                    if extract_wkt_method_raw(node) is .Some(mraw) && map_wkt_method(mraw).is_none() {
+                        return cat_crs
+                    }
                 }
+                let parsed = parse_wkt_explicit(node)?
                 if terrio_crs.Crs.params_compatible(parsed, cat_crs) {
                     return cat_crs
                 }
@@ -931,8 +946,8 @@ priv fn wkt1_method_name(method: str, p: terrio_crs.ProjParams) -> str {
         "eqdc" => "Equidistant_Conic"
         "omerc" => if p.no_uoff { "Hotine_Oblique_Mercator_Azimuth_Center" } else { "Hotine_Oblique_Mercator" }
         "somerc" => "Swiss_Oblique_Cylindrical"
-        "krovak" => "Krovak"
-        "mod_krovak" => "Krovak_Modified"
+        "krovak" => if p.czech { "Krovak_South_Orientated" } else { "Krovak" }
+        "mod_krovak" => if p.czech { "Krovak_Modified_South_Orientated" } else { "Krovak_Modified" }
         "cass" => "Cassini_Soldner"
         "poly" => "Polyconic"
         "eqc" => "Equirectangular"
@@ -981,8 +996,8 @@ pub fn ogc_method_name(method: str, p: terrio_crs.ProjParams) -> str {
         "eqdc" => "Equidistant Conic"
         "omerc" => if p.no_uoff { "Hotine Oblique Mercator (variant B)" } else { "Hotine Oblique Mercator (variant A)" }
         "somerc" => "Swiss Oblique Cylindrical"
-        "krovak" => "Krovak (North Orientated)"
-        "mod_krovak" => "Krovak Modified (North Orientated)"
+        "krovak" => if p.czech { "Krovak (South Orientated)" } else { "Krovak (North Orientated)" }
+        "mod_krovak" => if p.czech { "Krovak Modified (South Orientated)" } else { "Krovak Modified (North Orientated)" }
         "cass" => "Cassini-Soldner"
         "poly" => "American Polyconic"
         "eqc" => "Equidistant Cylindrical"

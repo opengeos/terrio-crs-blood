@@ -476,6 +476,16 @@ pub fn to_geokeys(c: terrio_crs.Crs) -> GeoKeys fails { terrio_crs.proj.CrsError
         }
         push_short_key(mut dir, 2048, code)
         if code == 32767 {
+            if std.f64.abs(c.to_deg - 1.0) > 1e-12 {
+                if std.f64.abs(c.to_deg - 0.9) < 1e-9 {
+                    push_short_key(mut dir, 2054, 9105)
+                } else if std.f64.abs(c.to_deg - terrio_crs.math.RAD_TO_DEG) < 1e-9 {
+                    push_short_key(mut dir, 2054, 9101)
+                } else {
+                    push_short_key(mut dir, 2054, 32767)
+                    push_double_key(mut dir, mut doubles, 2055, c.to_deg * terrio_crs.math.DEG_TO_RAD)
+                }
+            }
             push_double_key(mut dir, mut doubles, 2057, c.ell.a)
             if c.ell.es != 0.0 {
                 push_double_key(mut dir, mut doubles, 2059, 1.0 / (1.0 - std.f64.sqrt(c.ell.one_es)))

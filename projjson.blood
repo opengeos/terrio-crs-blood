@@ -49,8 +49,8 @@ priv fn method_to_proj(name: str) -> Option<str> {
         "equidistantconic" => .Some("eqdc")
         "hotineobliquemercatorvariantb" | "hotineobliquemercatorvarianta" | "hotineobliquemercator" => .Some("omerc")
         "swissobliquecylindrical" => .Some("somerc")
-        "krovak" | "krovaknorthorientated" => .Some("krovak")
-        "krovakmodified" | "krovakmodifiednorthorientated" => .Some("mod_krovak")
+        "krovak" | "krovaknorthorientated" | "krovaksouthorientated" => .Some("krovak")
+        "krovakmodified" | "krovakmodifiednorthorientated" | "krovakmodifiedsouthorientated" => .Some("mod_krovak")
         "cassinisoldner" => .Some("cass")
         "americanpolyconic" | "polyconic" => .Some("poly")
         "equidistantcylindrical" | "equirectangular" => .Some("eqc")
@@ -312,6 +312,19 @@ priv fn has_explicit_projjson_def(cur: std.json.Cursor, kind: str) -> bool {
     }
 }
 
+priv fn read_first_axis_north_south(cur: std.json.Cursor) -> Option<bool> {
+    let .Ok(.Some(cs)) = try cur.opt_field("coordinate_system") else { return .None }
+    let .Ok(.Some(axes)) = try cs.opt_field("axis") else { return .None }
+    let it = axes
+    let .Ok(.Some(ax0)) = try it.next_elem() else { return .None }
+    let .Ok(.Some(dir)) = try ax0.opt_str("direction") else { return .None }
+    match std.text.ascii_lower_str(dir.trim()) {
+        "north" | "south" => .Some(true)
+        "east" | "west" => .Some(false)
+        _ => .None
+    }
+}
+
 priv fn parse_projjson_explicit(cur: std.json.Cursor, kind: str, depth: u64) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError } {
     let name = ((try cur.opt_str("name")).ok() ?? .None) ?? ""
     match kind {
@@ -324,7 +337,6 @@ priv fn parse_projjson_explicit(cur: std.json.Cursor, kind: str, depth: u64) -> 
             let spec = if is_cartesian { "+proj=geocent" } else { "+proj=longlat" }
             if (try cur.opt_field("datum")) is .Ok(.Some(d)) {
                 read_ellipsoid_into(d, mut spec)
-                read_prime_meridian_into(d, mut spec)?
             } else if (try cur.opt_field("datum_ensemble")) is .Ok(.Some(d)) {
                 read_ellipsoid_into(d, mut spec)
             } else {
@@ -340,10 +352,17 @@ priv fn parse_projjson_explicit(cur: std.json.Cursor, kind: str, depth: u64) -> 
             }
             let base = terrio_crs.Crs.from_proj(spec)?
             let epsg = cursor_epsg_id(cur)
+            let ne_axes = if is_cartesian {
+                false
+            } else if read_first_axis_north_south(cur) is .Some(ns) {
+                ns
+            } else {
+                epsg.is_some()
+            }
             terrio_crs.Crs {
                 name: if name.is_empty() { base.name } else { name }
                 epsg
-                north_east_axes: !is_cartesian && epsg.is_some()
+                north_east_axes: ne_axes
                 ..base
             }
         }
@@ -377,6 +396,9 @@ priv fn parse_projjson_explicit(cur: std.json.Cursor, kind: str, depth: u64) -> 
             }
             if mnorm == "hotineobliquemercatorvariantb" {
                 spec.push(" +no_uoff")
+            }
+            if mnorm == "krovaksouthorientated" || mnorm == "krovakmodifiedsouthorientated" {
+                spec.push(" +czech")
             }
             if (try conv.opt_field("parameters")) is .Ok(.Some(params_arr)) {
                 let it = params_arr
@@ -526,19 +548,26 @@ priv fn parse_projjson_cursor(cur: std.json.Cursor, depth: u64) -> terrio_crs.Cr
             if !has_explicit_projjson_def(cur, kind) && kind != "CompoundCRS" {
                 return cat_crs
             }
-            let parsed = if (try parse_projjson_explicit(cur, kind, depth)) is .Ok(p) {
-                p
-            } else {
-                return cat_crs
+            if kind == "ProjectedCRS" {
+                if (try cur.opt_field("conversion")) is .Ok(.Some(conv)) {
+                    if (try conv.opt_field("method")) is .Ok(.Some(meth)) {
+                        let mname = ((try meth.opt_str("name")).ok() ?? .None) ?? ""
+                        if !mname.is_empty() && method_to_proj(mname).is_none() {
+                            return cat_crs
+                        }
+                    }
+                }
             }
+            let parsed = parse_projjson_explicit(cur, kind, depth)?
             if terrio_crs.Crs.params_compatible(parsed, cat_crs) {
+                let axis_ok = !parsed.is_geographic || parsed.north_east_axes == cat_crs.north_east_axes
                 let vert_ok = match (parsed.vertical, cat_crs.vertical) {
                     (.Some(v1), .Some(v2)) =>
                         v1.down == v2.down && std.f64.abs(v1.to_meter - v2.to_meter) < 1e-9
                     (.None, .None) => true
                     _ => false
                 }
-                if vert_ok {
+                if axis_ok && vert_ok {
                     return cat_crs
                 }
             }
