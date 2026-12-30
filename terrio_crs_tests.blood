@@ -171,8 +171,9 @@ test "property: Helmert 7-parameter datum transform round-trips in 3D" (seed: u6
     let lon = -6.0 + tape.pick(8000).to_f64() * 0.001
     let lat = 50.0 + tape.pick(9000).to_f64() * 0.001
     let z = -50.0 + tape.pick(2000).to_f64() * 0.5
-    let to_bng = Transform.from_specs("EPSG:4326", "EPSG:27700")?
-    let to_wgs = Transform.from_specs("EPSG:27700", "EPSG:4326")?
+    let osgb_3d = "+proj=tmerc +lat_0=49 +lon_0=-2 +k=0.9996012717 +x_0=400000 +y_0=-100000 +datum=OSGB36 +units=m"
+    let to_bng = Transform.from_specs("EPSG:4326", osgb_3d)?
+    let to_wgs = Transform.from_specs(osgb_3d, "EPSG:4326")?
     let p = Transform.transform_3d(to_bng, lon, lat, z)?
     let back = Transform.transform_3d(to_wgs, p.x, p.y, p.z)?
     assert_near(back.x, lon, 1e-8)
@@ -350,8 +351,53 @@ test "transform_bounds includes enclosed South Pole and handles regular boxes" {
         max_x: 10.0
         max_y: 50.0
     })?
-    assert mb.min_x < -1_110_000.0 && mb.max_x > 1_110_000.0
-    assert mb.min_y > 4_860_000.0 && mb.max_y > 6_440_000.0
+    assert_near(mb.min_x, -1113194.9079327357, 1e-4)
+    assert_near(mb.max_x, 1113194.9079327357, 1e-4)
+    assert_near(mb.min_y, 4865942.279503175, 1e-4)
+    assert_near(mb.max_y, 6446275.841017161, 1e-4)
+
+    // Equivalent geographic bounds: in-range boxes stay unchanged (even with densify = 0),
+    // while boxes extending outside [-180, 180] trigger antimeridian wrap detection.
+    let tf_id = Transform.from_specs("EPSG:4326", "EPSG:4326")?
+    let in_range = Transform.transform_bounds_densified(tf_id, terrio_crs.proj.Bounds2 {
+        min_x: -100.0
+        min_y: -10.0
+        max_x: 100.0
+        max_y: 10.0
+    }, 0)?
+    assert_near(in_range.min_x, -100.0, 1e-9)
+    assert_near(in_range.max_x, 100.0, 1e-9)
+    assert_near(in_range.min_y, -10.0, 1e-9)
+    assert_near(in_range.max_y, 10.0, 1e-9)
+
+    let wrapped = Transform.transform_bounds(tf_id, terrio_crs.proj.Bounds2 {
+        min_x: 170.0
+        min_y: -10.0
+        max_x: 190.0
+        max_y: 10.0
+    })?
+    assert_near(wrapped.min_x, -180.0, 1e-9)
+    assert_near(wrapped.max_x, 180.0, 1e-9)
+    assert_near(wrapped.min_y, -10.0, 1e-9)
+    assert_near(wrapped.max_y, 10.0, 1e-9)
+
+    // Partial out-of-domain samples are skipped; all-failing bounds return CrsError.
+    let tf_ortho = Transform.from_specs("EPSG:4326", "+proj=ortho +lat_0=0 +lon_0=0 +datum=WGS84")?
+    let partial = Transform.transform_bounds(tf_ortho, terrio_crs.proj.Bounds2 {
+        min_x: 70.0
+        min_y: -10.0
+        max_x: 110.0
+        max_y: 10.0
+    })?
+    assert std.f64.is_finite(partial.min_x) && std.f64.is_finite(partial.max_x)
+    assert partial.max_x > partial.min_x
+    let all_back = try Transform.transform_bounds(tf_ortho, terrio_crs.proj.Bounds2 {
+        min_x: 140.0
+        min_y: -10.0
+        max_x: 160.0
+        max_y: 10.0
+    })
+    assert all_back.is_err()
 }
 
 test "Crs.equivalent and authority axis order options" {
@@ -361,11 +407,70 @@ test "Crs.equivalent and authority axis order options" {
     assert Crs.equivalent(a, b)
     assert !Crs.equivalent(a, c)
 
+    // Low-altitude geos projections where fixed mid-latitude probes fail must compare by parameters.
+    let g4 = Crs.from_proj("+proj=geos +h=400000 +datum=WGS84")?
+    let g4b = Crs.from_proj("+proj=geos +h=400000 +datum=WGS84")?
+    let g5 = Crs.from_proj("+proj=geos +h=500000 +datum=WGS84")?
+    assert Crs.equivalent(g4, g4b)
+    assert !Crs.equivalent(g4, g5)
+
+    // Helmert equality must account for pivot effect on the affine operation.
+    let base_wgs = Crs.from_epsg(4326)?
+    let h_origin = terrio_crs.datum.Helmert.from_params(
+        terrio_crs.datum.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        terrio_crs.datum.Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        0.0,
+        .PositionVector,
+        .Approximate,
+        terrio_crs.datum.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    )
+    let h_shifted = terrio_crs.datum.Helmert.from_params(
+        terrio_crs.datum.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        terrio_crs.datum.Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        0.0,
+        .PositionVector,
+        .Approximate,
+        terrio_crs.datum.Vec3 { x: 1_000_000.0, y: 0.0, z: 0.0 },
+    )
+    let crs_p0 = Crs {
+        datum_code: 0
+        ops: [terrio_crs.datum.DatumOp.from_towgs84(base_wgs.ell, h_origin.clone())]
+        ..base_wgs.clone()
+    }
+    let crs_p1 = Crs {
+        datum_code: 0
+        ops: [terrio_crs.datum.DatumOp.from_towgs84(base_wgs.ell, h_shifted)]
+        ..base_wgs.clone()
+    }
+    assert !Crs.equivalent(crs_p0, crs_p1)
+    // Compensating translation for the shifted pivot produces an identical affine transform.
+    let z_rot = terrio_crs.math.SEC_TO_RAD
+    let h_comp = terrio_crs.datum.Helmert.from_params(
+        terrio_crs.datum.Vec3 { x: 0.0, y: 1_000_000.0 * z_rot, z: 0.0 },
+        terrio_crs.datum.Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        0.0,
+        .PositionVector,
+        .Approximate,
+        terrio_crs.datum.Vec3 { x: 1_000_000.0, y: 0.0, z: 0.0 },
+    )
+    let sample_xyz = terrio_crs.datum.Vec3 { x: 4_000_000.0, y: 1_000_000.0, z: 4_800_000.0 }
+    let a0 = terrio_crs.datum.Helmert.apply(h_origin, sample_xyz, .Forward)
+    let a2 = terrio_crs.datum.Helmert.apply(h_comp, sample_xyz, .Forward)
+    assert_near(a0.x, a2.x, 1e-6)
+    assert_near(a0.y, a2.y, 1e-6)
+    assert_near(a0.z, a2.z, 1e-6)
+    let crs_p2 = Crs {
+        datum_code: 0
+        ops: [terrio_crs.datum.DatumOp.from_towgs84(base_wgs.ell, h_comp)]
+        ..base_wgs
+    }
+    assert Crs.equivalent(crs_p0, crs_p2)
+
     let wgs = Crs.from_epsg(4326)?
     let merc = Crs.from_epsg(3857)?
     assert Crs.has_north_east_axis_order(wgs)
     assert !Crs.has_north_east_axis_order(merc)
-    let tf_auth = Transform.with_options(wgs, merc, TransformOptions { always_xy: false })
+    let tf_auth = Transform.with_options(wgs, merc, TransformOptions { always_xy: false, allow_ballpark: true })
     // With always_xy=false, EPSG:4326 takes (lat, lon)
     let p = Transform.transform_2d(tf_auth, 37.7749, -122.4194)?
     assert_near(p.x, -13627665.271218073, 1e-6)
@@ -402,12 +507,29 @@ test "embedded EPSG catalog loads 8545 CRSs, 5518 ops, and 585 compounds" {
     assert_near(p_ai.y, 2015021.2225196701, 1e-3)
 }
 
-test "compound CRS (EPSG:7415) and geocentric XYZ (EPSG:4978) round-trip" {
+test "compound CRS (EPSG:7415, EPSG:8700, EPSG:9289) and geocentric XYZ (EPSG:4978) round-trip" {
+    // EPSG:7415 (Amersfoort / RD New + NAP height) -> EPSG:4326 (2D geographic):
+    // vertical units are metres and no geoid shift is applied, matching PROJ/terrio v0.16.1.
     let tf_comp = Transform.from_specs("EPSG:7415", "EPSG:4326")?
     let p = Transform.transform_3d(tf_comp, 122096.81, 486744.86, 12.5)?
     assert_near(p.x, 4.9041, 1e-4)
     assert_near(p.y, 52.3676, 1e-4)
     assert_near(p.z, 12.5, 1e-6)
+    let info_7415 = format_crs_info(tf_comp.src)
+    assert info_7415.contains("vertical datum shift not applied")
+
+    // Vertical unit conversion (ft -> m) on EPSG:8700 (NAD83 / Arizona East (ft) + NAVD88 height (ft))
+    let tf_ft = Transform.from_specs("EPSG:8700", "EPSG:4326")?
+    let p_ft = Transform.transform_3d(tf_ft, 700000.0, 900000.0, 100.0)?
+    assert_near(p_ft.z, 30.48, 1e-6)
+
+    // Depth orientation sign flip (down -> up) on EPSG:9289 (ETRS89 + LAT-NLD depth)
+    let tf_depth = Transform.from_specs("EPSG:9289", "EPSG:4326")?
+    let p_depth = Transform.transform_3d(tf_depth, 4.9, 52.4, 25.0)?
+    assert_near(p_depth.z, -25.0, 1e-6)
+    let tf_depth_inv = Transform.from_specs("EPSG:4326", "EPSG:9289")?
+    let p_depth_back = Transform.transform_3d(tf_depth_inv, p_depth.x, p_depth.y, p_depth.z)?
+    assert_near(p_depth_back.z, 25.0, 1e-6)
 
     let tf_xyz = Transform.from_specs("EPSG:4326", "EPSG:4978")?
     let xyz = Transform.transform_3d(tf_xyz, -122.4194, 37.7749, 100.0)?
@@ -416,6 +538,310 @@ test "compound CRS (EPSG:7415) and geocentric XYZ (EPSG:4978) round-trip" {
     assert_near(back.x, -122.4194, 1e-11)
     assert_near(back.y, 37.7749, 1e-11)
     assert_near(back.z, 100.0, 1e-6)
+}
+
+test "catalog op and vertical integrity: zero dropped ops and valid vertical directions" {
+    let cat = terrio_crs.epsg.EpsgCatalog.load()?
+    // Verify all 5,518 datum ops parse cleanly with zero silent drops
+    let op_keys = cat.op_lines.keys_view()
+    assert op_keys.len() == 5518
+    for id in op_keys {
+        let resolved = terrio_crs.epsg.EpsgCatalog.resolve_ops(cat, "$id")?
+        assert resolved.len() == 1
+    }
+    // Verify all 309 vertical CRSs parse cleanly with proper up/down direction counts
+    let vert_keys = cat.vert_lines.keys_view()
+    assert vert_keys.len() == 309
+    let down_count: u64 = 0
+    for id in vert_keys {
+        let .Some(vr) = terrio_crs.epsg.EpsgCatalog.lookup_vertical(cat, id) else {
+            assert false
+            return
+        }
+        assert vr.to_meter > 0.0
+        if vr.down {
+            down_count += 1
+        }
+    }
+    assert down_count == 56
+
+    // Verify all 585 compound CRSs resolve both horizontal and vertical records
+    let comp_keys = cat.comp_lines.keys_view()
+    assert comp_keys.len() == 585
+    for id in comp_keys {
+        let .Some(comp) = terrio_crs.epsg.EpsgCatalog.lookup_compound(cat, id) else {
+            assert false
+            return
+        }
+        assert terrio_crs.epsg.EpsgCatalog.lookup_crs(cat, comp.horizontal).is_some()
+        assert terrio_crs.epsg.EpsgCatalog.lookup_vertical(cat, comp.vertical).is_some()
+    }
+
+    // Verify fast-path EPSG codes match catalog-path transforms (including 27700 height preservation)
+    let fast_codes: Vec<(u32, f64, f64)> = [
+        (32610, -122.4194, 37.7749),
+        (3857, -122.4194, 37.7749),
+        (5070, -96.0, 39.0),
+        (2154, 2.3522, 48.8566),
+        (27700, -0.1276, 51.5074),
+    ]
+    let wgs_fast = Crs.from_epsg(4326)?
+    let wgs_cat = Crs.from_epsg_with_catalog(cat, 4326)?
+    for item in fast_codes {
+        let (code, lon, lat) = item
+        let c_fast = Crs.from_epsg(code)?
+        let c_cat = Crs.from_epsg_with_catalog(cat, code)?
+        let pf = Transform.transform_3d(Transform.new(wgs_fast, c_fast), lon, lat, 10.0)?
+        let pc = Transform.transform_3d(Transform.new(wgs_cat, c_cat), lon, lat, 10.0)?
+        assert_near(pf.x, pc.x, 1e-3)
+        assert_near(pf.y, pc.y, 1e-3)
+        assert_near(pf.z, pc.z, 1e-6)
+    }
+    let bng_fast = Crs.from_epsg(27700)?
+    let bng_cat = Crs.from_epsg_with_catalog(cat, 27700)?
+    let bng_p_fast = Transform.transform_3d(Transform.new(bng_fast, wgs_fast), 530000.0, 180000.0, 10.0)?
+    let bng_p_cat = Transform.transform_3d(Transform.new(bng_cat, wgs_cat), 530000.0, 180000.0, 10.0)?
+    assert_near(bng_p_fast.z, 10.0, 1e-6)
+    assert_near(bng_p_cat.z, 10.0, 1e-6)
+
+    // Confirm zero non-WGS84 catalog CRSs have empty op_ids
+    let crs_keys = cat.crs_lines.keys_view()
+    for id in crs_keys {
+        let .Some(rec) = terrio_crs.epsg.EpsgCatalog.lookup_crs(cat, id) else {
+            assert false
+            return
+        }
+        if rec.datum != 0 && rec.datum != 6326 {
+            assert !rec.op_ids.is_empty()
+        }
+    }
+}
+
+test "grid-only and missing-op datums fail explicitly instead of silently passing through" {
+    let wgs = Crs.from_epsg(4326)?
+    let .Some(grid_steps) = terrio_crs.datum.parse_steps("hgridshift grids=us_noaa_conus.tif") else {
+        assert false
+        return
+    }
+    let grid_op = terrio_crs.datum.DatumOp {
+        name: "grid-only"
+        bounds: [-180.0, -90.0, 180.0, 90.0]
+        accuracy: 0.1
+        offshore: false
+        ballpark: false
+        keeps_height: false
+        has_grid: true
+        steps: grid_steps
+    }
+    let crs_grid_in_ops = Crs {
+        name: "Synthetic Grid-Only Datum"
+        datum_code: 99999
+        ops: [grid_op.clone()]
+        grid_ops: []
+        ..wgs.clone()
+    }
+    let err1 = try Transform.transform_2d(Transform.new(crs_grid_in_ops, wgs), -100.0, 40.0)
+    assert err1.is_err()
+
+    let crs_empty_ops = Crs {
+        name: "Synthetic Missing-Op Datum"
+        datum_code: 99998
+        ops: []
+        grid_ops: [grid_op]
+        ..wgs.clone()
+    }
+    let err2 = try Transform.transform_2d(Transform.new(crs_empty_ops, wgs), -100.0, 40.0)
+    assert err2.is_err()
+    // Empty ops + grid_ops must NOT bypass datum check even against a custom ellipsoid-only PROJ target
+    let custom_wgs = Crs.from_proj("+proj=longlat +ellps=WGS84")?
+    let err2b = try Transform.transform_2d(Transform.new(crs_empty_ops, custom_wgs), -100.0, 40.0)
+    assert err2b.is_err()
+    let err3 = try Transform.transform_2d(Transform.new(wgs, crs_grid_in_ops), -100.0, 40.0)
+    assert err3.is_err()
+
+    // Malformed numeric step parameters are rejected instead of defaulting to zero
+    assert terrio_crs.datum.parse_steps("helmert x=oops").is_none()
+    assert terrio_crs.datum.parse_steps("geogoffset dlon=nan").is_none()
+
+    // EPSG:2009 uses ballpark op 5 by default (matching terrio v0.16.1), and fails when allow_ballpark=false
+    let c2009 = Crs.from_epsg(2009)?
+    let p_bp = Transform.transform_2d(Transform.new(c2009, wgs), 300000.0, 5000000.0)?
+    assert_near(p_bp.x, -58.56103265821595, 1e-6)
+    assert_near(p_bp.y, 45.141913187846804, 1e-6)
+    let tf_no_bp = Transform.with_options(
+        c2009,
+        wgs,
+        TransformOptions { always_xy: true, allow_ballpark: false },
+    )
+    let err_bp = try Transform.transform_2d(tf_no_bp, 300000.0, 5000000.0)
+    assert err_bp.is_err()
+
+    // ops_equivalent must return false when DatumOp.apply fails (never mask failures as equal)
+    let bad_a = Crs { datum_code: 0, ..crs_grid_in_ops.clone() }
+    let bad_b = Crs { datum_code: 0, ..crs_grid_in_ops }
+    assert !Crs.equivalent(bad_a, bad_b)
+}
+
+test "antimeridian area-of-use op selection, +axis= round-trips, and 4D transform" {
+    // Antimeridian-crossing bounds (west=170 > east=-170) contain 175 and -175, but not 0.
+    let .Some(steps_a) = terrio_crs.datum.parse_steps("geogoffset dlon=3600 dlat=0") else { assert false; return }
+    let .Some(steps_b) = terrio_crs.datum.parse_steps("geogoffset dlon=-3600 dlat=0") else { assert false; return }
+    let op_pacific = terrio_crs.datum.DatumOp {
+        name: "pacific-antimeridian"
+        bounds: [170.0, -30.0, -170.0, 30.0]
+        accuracy: 1.0
+        offshore: false
+        ballpark: false
+        keeps_height: false
+        has_grid: false
+        steps: steps_a
+    }
+    let op_global = terrio_crs.datum.DatumOp {
+        name: "global-fallback"
+        bounds: [-180.0, -90.0, 180.0, 90.0]
+        accuracy: 10.0
+        offshore: false
+        ballpark: false
+        keeps_height: false
+        has_grid: false
+        steps: steps_b
+    }
+    assert terrio_crs.datum.DatumOp.contains(op_pacific, 175.0, 0.0)
+    assert terrio_crs.datum.DatumOp.contains(op_pacific, -175.0, 0.0)
+    assert !terrio_crs.datum.DatumOp.contains(op_pacific, 0.0, 0.0)
+
+    let wgs = Crs.from_epsg(4326)?
+    let multi = Crs {
+        name: "Multi-Op Antimeridian Test"
+        datum_code: 99997
+        ops: [op_global.clone(), op_pacific.clone()]
+        ..wgs.clone()
+    }
+    let tf_multi = Transform.new(multi, wgs)
+    // Inside Pacific antimeridian box: picks +1 deg dlon (op_pacific, accuracy 1.0)
+    let p_east = Transform.transform_2d(tf_multi, 175.0, 0.0)?
+    assert_near(p_east.x, 176.0, 1e-6)
+    let p_west = Transform.transform_2d(tf_multi, -175.0, 0.0)?
+    assert_near(p_west.x, -174.0, 1e-6)
+    // Outside Pacific box: picks -1 deg dlon (op_global, accuracy 10.0)
+    let p_atl = Transform.transform_2d(tf_multi, 0.0, 0.0)?
+    assert_near(p_atl.x, -1.0, 1e-6)
+
+    // +axis= explicit orientation matches PROJ / terrio v0.16.1 (unconditional projected axis order) and round-trips
+    let enu_tf = Transform.from_specs("EPSG:4326", "+proj=tmerc +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +axis=enu")?
+    let p_enu = Transform.transform_2d(enu_tf, 16.0, 48.0)?
+    assert_near(p_enu.x, 74624.96247102109, 1e-4)
+    assert_near(p_enu.y, 5318911.573864951, 1e-4)
+
+    let neu_tf = Transform.from_specs("EPSG:4326", "+proj=tmerc +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +axis=neu")?
+    let p_neu = Transform.transform_2d(neu_tf, 16.0, 48.0)?
+    assert_near(p_neu.x, p_enu.y, 1e-6)
+    assert_near(p_neu.y, p_enu.x, 1e-6)
+
+    let wsu_tf = Transform.from_specs("EPSG:4326", "+proj=tmerc +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +axis=wsu")?
+    let p_wsu = Transform.transform_2d(wsu_tf, 16.0, 48.0)?
+    assert_near(p_wsu.x, -p_enu.x, 1e-6)
+    assert_near(p_wsu.y, -p_enu.y, 1e-6)
+
+    let lo31_tf = Transform.from_specs("EPSG:4326", "EPSG:2054")?
+    let p_lo31 = Transform.transform_2d(lo31_tf, 31.0, -29.0)?
+    assert_near(p_lo31.x, 0.0, 1e-4)
+    assert_near(p_lo31.y, 3209269.3238829165, 1e-3)
+
+    let axis_specs: Vec<str> = [
+        "+proj=tmerc +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +axis=enu",
+        "+proj=tmerc +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +axis=neu",
+        "+proj=tmerc +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +axis=wsu",
+        "+proj=tmerc +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +axis=swu",
+    ]
+    for sp in axis_specs {
+        let tf_f = Transform.from_specs("EPSG:4326", sp)?
+        let tf_i = Transform.from_specs(sp, "EPSG:4326")?
+        let xy = Transform.transform_2d(tf_f, 16.0, 48.0)?
+        let back = Transform.transform_2d(tf_i, xy.x, xy.y)?
+        assert_near(back.x, 16.0, 1e-8)
+        assert_near(back.y, 48.0, 1e-8)
+    }
+    let bad_axis = try Crs.from_proj("+proj=tmerc +lat_0=0 +lon_0=15 +datum=WGS84 +axis=xyz")
+    assert bad_axis.is_err()
+
+    // north_east_axes is true for +axis=neu and false for south-first +axis=swu/+axis=seu
+    let c_neu = Crs.from_proj("+proj=tmerc +lat_0=0 +lon_0=15 +datum=WGS84 +axis=neu")?
+    let c_swu = Crs.from_proj("+proj=tmerc +lat_0=0 +lon_0=15 +datum=WGS84 +axis=swu")?
+    assert Crs.has_north_east_axis_order(c_neu)
+    assert !Crs.has_north_east_axis_order(c_swu)
+
+    // Non-finite epoch is rejected by Transform.transform_4d
+    let tf_4d_check = Transform.from_specs("EPSG:4326", "EPSG:3857")?
+    let nan_ep = try Transform.transform_4d(tf_4d_check, 0.0, 0.0, 0.0, std.f64.NAN)
+    assert nan_ep.is_err()
+    let inf_ep = try Transform.transform_4d(tf_4d_check, 0.0, 0.0, 0.0, std.f64.INFINITY)
+    assert inf_ep.is_err()
+
+    // Same-datum PROJ +datum=OSGB36 vs EPSG:4277 (datum 6277) is a zero-shift no-op
+    let tf_osgb_same = Transform.from_specs("+proj=longlat +datum=OSGB36", "EPSG:4277")?
+    let p_osgb = Transform.transform_2d(tf_osgb_same, -1.5, 52.5)?
+    assert_near(p_osgb.x, -1.5, 1e-12)
+    assert_near(p_osgb.y, 52.5, 1e-12)
+
+    // Out-of-area points fall back to the first non-grid op, matching PROJ / terrio v0.16.1
+    let tf_out_4289 = Transform.from_specs("EPSG:4289", "EPSG:4326")?
+    let p_out_4289 = Transform.transform_2d(tf_out_4289, 0.0, 0.0)?
+    assert_near(p_out_4289.x, -0.00006930454923408844, 1e-9)
+    assert_near(p_out_4289.y, 0.0041142248269144515, 1e-9)
+    let tf_out_4600 = Transform.from_specs("EPSG:4600", "EPSG:4326")?
+    let p_out_4600 = Transform.transform_2d(tf_out_4600, 0.0, 0.0)?
+    assert_near(p_out_4600.x, 0.0012222222222222224, 1e-9)
+    assert_near(p_out_4600.y, -0.005, 1e-9)
+
+    // Crs.equivalent compares full op lists, accuracy, time-dependent rates, grid_ops, and geocentric units
+    let c_ops_a = Crs { datum_code: 0, ops: [op_global.clone(), op_pacific.clone()], ..wgs.clone() }
+    let c_ops_b = Crs { datum_code: 0, ops: [op_global.clone()], ..wgs.clone() }
+    assert !Crs.equivalent(c_ops_a, c_ops_b)
+    let op_global_hi = terrio_crs.datum.DatumOp { accuracy: 0.5, ..op_global.clone() }
+    let op_pacific_lo = terrio_crs.datum.DatumOp { accuracy: 20.0, ..op_pacific.clone() }
+    let c_ops_rev_acc = Crs { datum_code: 0, ops: [op_global_hi, op_pacific_lo], ..wgs.clone() }
+    assert !Crs.equivalent(c_ops_a, c_ops_rev_acc)
+    let c_grid_a = Crs { datum_code: 0, ops: [op_global.clone()], grid_ops: [op_pacific], ..wgs.clone() }
+    let c_grid_b = Crs { datum_code: 0, ops: [op_global], grid_ops: [], ..wgs.clone() }
+    assert !Crs.equivalent(c_grid_a, c_grid_b)
+
+    let .Some(s_r1) = terrio_crs.datum.parse_steps("cart ellps=GRS80;helmert x=0 y=0 z=0 dx=0.05 t_epoch=2000;inv cart ellps=WGS84") else { assert false; return }
+    let .Some(s_r2) = terrio_crs.datum.parse_steps("cart ellps=GRS80;helmert x=0 y=0 z=0 dx=0.10 t_epoch=2000;inv cart ellps=WGS84") else { assert false; return }
+    let op_r1 = terrio_crs.datum.DatumOp { name: "r1", bounds: [-180.0, -90.0, 180.0, 90.0], accuracy: 0.01, offshore: false, ballpark: false, keeps_height: false, has_grid: false, steps: s_r1 }
+    let op_r2 = terrio_crs.datum.DatumOp { name: "r2", bounds: [-180.0, -90.0, 180.0, 90.0], accuracy: 0.01, offshore: false, ballpark: false, keeps_height: false, has_grid: false, steps: s_r2 }
+    let c_r1 = Crs { datum_code: 0, ops: [op_r1], ..wgs.clone() }
+    let c_r2 = Crs { datum_code: 0, ops: [op_r2], ..wgs }
+    assert !Crs.equivalent(c_r1, c_r2)
+
+    let gc_m = Crs.from_proj("+proj=geocent +datum=WGS84 +units=m")?
+    let gc_km = Crs.from_proj("+proj=geocent +datum=WGS84 +units=km")?
+    assert !Crs.equivalent(gc_m, gc_km)
+
+    // Geographic +to_deg=0.9 (grads) on EPSG:4807 matches terrio v0.16.1 and round-trips
+    let tf_4807 = Transform.from_specs("EPSG:4807", "EPSG:4326")?
+    let p_4807 = Transform.transform_2d(tf_4807, 0.0, 50.0)?
+    assert_near(p_4807.x, 2.3365557282545906, 1e-6)
+    assert_near(p_4807.y, 44.99997468352174, 1e-6)
+    let tf_4807_inv = Transform.from_specs("EPSG:4326", "EPSG:4807")?
+    let p_4807_back = Transform.transform_2d(tf_4807_inv, p_4807.x, p_4807.y)?
+    assert_near(p_4807_back.x, 0.0, 1e-6)
+    assert_near(p_4807_back.y, 50.0, 1e-6)
+
+    // EPSG:4805 and EPSG:31252 (MGI Ferro, op 2014) agree on WGS 84 longitude (~14.999 E, no extra Ferro offset)
+    let tf_4805_wgs = Transform.from_specs("EPSG:4805", "EPSG:4326")?
+    let tf_4805_31252 = Transform.from_specs("EPSG:4805", "EPSG:31252")?
+    let tf_31252_wgs = Transform.from_specs("EPSG:31252", "EPSG:4326")?
+    let p_direct = Transform.transform_2d(tf_4805_wgs, 32.6666666667, 45.0)?
+    let p_proj = Transform.transform_2d(tf_4805_31252, 32.6666666667, 45.0)?
+    let p_via_31252 = Transform.transform_2d(tf_31252_wgs, p_proj.x, p_proj.y)?
+    assert_near(p_via_31252.x, p_direct.x, 1e-6)
+    assert_near(p_via_31252.y, p_direct.y, 1e-6)
+
+    // Crs.from_epsg_pair works for two non-fast-path catalog codes
+    let (c_ca, c_jp) = Crs.from_epsg_pair(2227, 6677)?
+    assert c_ca.epsg == .Some(2227)
+    assert c_jp.epsg == .Some(6677)
 }
 
 test "15-parameter time-dependent Helmert pipeline varies with epoch" {
@@ -442,6 +868,150 @@ test "15-parameter time-dependent Helmert pipeline varies with epoch" {
     assert_near(p2020.z - p2000.z, 1.0, 1e-6)
     let .Some(back) = terrio_crs.datum.DatumOp.apply(op, p2020, .Some(2020.0), true) else { assert false; return }
     assert_near(back.z, 0.0, 1e-6)
+}
+
+test "projection edge cases: eqc/cea poles, high-flattening cea poles, laea disc, poly, aeqd antipodal, krovak offsets" {
+    // Eqc and Cea must reject |lat_ts| = 90 degrees despite cos(pi/2) ~ 6.1e-17.
+    let bad_eqc = try Crs.from_proj("+proj=eqc +lat_ts=90 +datum=WGS84")
+    assert bad_eqc.is_err()
+    let bad_eqc_s = try Crs.from_proj("+proj=eqc +lat_ts=-90 +datum=WGS84")
+    assert bad_eqc_s.is_err()
+    let bad_cea = try Crs.from_proj("+proj=cea +lat_ts=90 +datum=WGS84")
+    assert bad_cea.is_err()
+
+    // High-flattening ellipsoid CEA round-trips both exact poles and near-pole latitudes.
+    let cea_spec = "+proj=cea +a=6378137 +rf=15"
+    let tf_cea_f = Transform.from_specs("+proj=longlat +a=6378137 +rf=15", cea_spec)?
+    let tf_cea_i = Transform.from_specs(cea_spec, "+proj=longlat +a=6378137 +rf=15")?
+    let p_n = Transform.transform_2d(tf_cea_f, 0.0, 90.0)?
+    let b_n = Transform.transform_2d(tf_cea_i, p_n.x, p_n.y)?
+    assert_near(b_n.y, 90.0, 1e-12)
+    let p_s = Transform.transform_2d(tf_cea_f, 0.0, -90.0)?
+    let b_s = Transform.transform_2d(tf_cea_i, p_s.x, p_s.y)?
+    assert_near(b_s.y, -90.0, 1e-12)
+    let p_89 = Transform.transform_2d(tf_cea_f, 0.0, 89.0)?
+    let b_89 = Transform.transform_2d(tf_cea_i, p_89.x, p_89.y)?
+    assert_near(b_89.y, 89.0, 1e-9)
+
+    // Ellipsoidal LAEA inverse must reject coordinates outside the valid disc.
+    let tf_laea_i = Transform.from_specs("+proj=laea +lat_0=0 +lon_0=0 +datum=WGS84", "EPSG:4326")?
+    let out_of_disc = try Transform.transform_2d(tf_laea_i, 3.0 * 6378137.0, 0.0)
+    assert out_of_disc.is_err()
+
+    // Polyconic inverse round-trips (120, 45) on both sphere and WGS84 within valid latitude bounds.
+    let poly_sph_f = Transform.from_specs("+proj=longlat +ellps=sphere", "+proj=poly +ellps=sphere")?
+    let poly_sph_i = Transform.from_specs("+proj=poly +ellps=sphere", "+proj=longlat +ellps=sphere")?
+    let ps = Transform.transform_2d(poly_sph_f, 120.0, 45.0)?
+    let bs = Transform.transform_2d(poly_sph_i, ps.x, ps.y)?
+    assert_near(bs.x, 120.0, 1e-8)
+    assert_near(bs.y, 45.0, 1e-8)
+
+    let poly_wgs_f = Transform.from_specs("EPSG:4326", "+proj=poly +datum=WGS84")?
+    let poly_wgs_i = Transform.from_specs("+proj=poly +datum=WGS84", "EPSG:4326")?
+    let pw = Transform.transform_2d(poly_wgs_f, 120.0, 45.0)?
+    let bw = Transform.transform_2d(poly_wgs_i, pw.x, pw.y)?
+    assert_near(bw.x, 120.0, 1e-8)
+    assert_near(bw.y, 45.0, 1e-8)
+
+    // AEQD near-antipodal fallback round-trips (179.5, 0.5) and control (179, 0).
+    let aeqd_f = Transform.from_specs("EPSG:4326", "+proj=aeqd +lat_0=0 +lon_0=0 +datum=WGS84")?
+    let aeqd_i = Transform.from_specs("+proj=aeqd +lat_0=0 +lon_0=0 +datum=WGS84", "EPSG:4326")?
+    let pa1 = Transform.transform_2d(aeqd_f, 179.5, 0.5)?
+    let ba1 = Transform.transform_2d(aeqd_i, pa1.x, pa1.y)?
+    assert_near(ba1.x, 179.5, 1e-6)
+    assert_near(ba1.y, 0.5, 1e-6)
+
+    let pa2 = Transform.transform_2d(aeqd_f, -179.5, -0.5)?
+    let ba2 = Transform.transform_2d(aeqd_i, pa2.x, pa2.y)?
+    assert_near(ba2.x, -179.5, 1e-6)
+    assert_near(ba2.y, -0.5, 1e-6)
+
+    let pa_anti = Transform.transform_2d(aeqd_f, 180.0, 0.0)?
+    let ba_anti = Transform.transform_2d(aeqd_i, pa_anti.x, pa_anti.y)?
+    assert_near(std.f64.abs(ba_anti.x), 180.0, 1e-6)
+    assert_near(ba_anti.y, 0.0, 1e-6)
+
+    let aeqd_mid_f = Transform.from_specs("EPSG:4326", "+proj=aeqd +lat_0=40 +lon_0=-96 +datum=WGS84")?
+    let aeqd_mid_i = Transform.from_specs("+proj=aeqd +lat_0=40 +lon_0=-96 +datum=WGS84", "EPSG:4326")?
+    let pa_mid = Transform.transform_2d(aeqd_mid_f, 83.7, -39.8)?
+    let ba_mid = Transform.transform_2d(aeqd_mid_i, pa_mid.x, pa_mid.y)?
+    assert_near(ba_mid.x, 83.7, 1e-6)
+    assert_near(ba_mid.y, -39.8, 1e-6)
+
+    let pa3 = Transform.transform_2d(aeqd_f, 179.0, 0.0)?
+    let ba3 = Transform.transform_2d(aeqd_i, pa3.x, pa3.y)?
+    assert_near(ba3.x, 179.0, 1e-8)
+    assert_near(ba3.y, 0.0, 1e-8)
+
+    // Krovak non-zero +x_0/+y_0 matches PROJ/terrio (applied before non-+czech sign flip) and round-trips.
+    let kr_spec = "+proj=krovak +lat_0=49.5 +lon_0=24.83333333333333 +alpha=30.28813975277778 +k=0.9999 +x_0=1000 +y_0=2000 +ellps=bessel +units=m"
+    let tf_kr_f = Transform.from_specs("+proj=longlat +ellps=bessel", kr_spec)?
+    let tf_kr_i = Transform.from_specs(kr_spec, "+proj=longlat +ellps=bessel")?
+    let p_kr = Transform.transform_2d(tf_kr_f, 14.4378, 50.0755)?
+    assert_near(p_kr.x, -742907.1890214921, 1e-3)
+    assert_near(p_kr.y, -1046567.9139431092, 1e-3)
+    let b_kr = Transform.transform_2d(tf_kr_i, p_kr.x, p_kr.y)?
+    assert_near(b_kr.x, 14.4378, 1e-8)
+    assert_near(b_kr.y, 50.0755, 1e-8)
+
+    let kr_cz_spec = "+proj=krovak +czech +lat_0=49.5 +lon_0=24.83333333333333 +alpha=30.28813975277778 +k=0.9999 +x_0=1000 +y_0=2000 +ellps=bessel +units=m"
+    let tf_cz_f = Transform.from_specs("+proj=longlat +ellps=bessel", kr_cz_spec)?
+    let p_cz = Transform.transform_2d(tf_cz_f, 14.4378, 50.0755)?
+    assert_near(p_cz.x, 742907.1890214921, 1e-3)
+    assert_near(p_cz.y, 1046567.9139431092, 1e-3)
+
+    // Robinson rejects non-finite and out-of-range latitudes without trapping.
+    let tf_rob = Transform.from_specs("EPSG:4326", "+proj=robin +lon_0=0 +datum=WGS84")?
+    let rob_inf = try Transform.transform_2d(tf_rob, 0.0, std.f64.INFINITY)
+    assert rob_inf.is_err()
+    let rob_huge = try Transform.transform_2d(tf_rob, 0.0, 1e308)
+    assert rob_huge.is_err()
+
+    // Eck4 and Moll handle exact poles and near-pole latitudes accurately.
+    let tf_eck4_f = Transform.from_specs("EPSG:4326", "+proj=eck4 +lon_0=0 +datum=WGS84")?
+    let tf_eck4_i = Transform.from_specs("+proj=eck4 +lon_0=0 +datum=WGS84", "EPSG:4326")?
+    let pe_pole = Transform.transform_2d(tf_eck4_f, 30.0, 90.0)?
+    let be_pole = Transform.transform_2d(tf_eck4_i, pe_pole.x, pe_pole.y)?
+    assert_near(be_pole.x, 30.0, 1e-8)
+    assert_near(be_pole.y, 90.0, 1e-8)
+    let pe_near = Transform.transform_2d(tf_eck4_f, 30.0, 89.9999)?
+    let be_near = Transform.transform_2d(tf_eck4_i, pe_near.x, pe_near.y)?
+    assert_near(be_near.x, 30.0, 1e-5)
+    assert_near(be_near.y, 89.9999, 1e-5)
+
+    let tf_moll_f = Transform.from_specs("EPSG:4326", "+proj=moll +lon_0=0 +datum=WGS84")?
+    let pm_pole = Transform.transform_2d(tf_moll_f, 30.0, 90.0)?
+    assert_near(pm_pole.x, 0.0, 1e-6)
+    assert pm_pole.y > 9_000_000.0
+}
+
+test "inverse round-trips for additional Tier 1 projections" {
+    let cases: Vec<(str, f64, f64)> = [
+        ("EPSG:28992", 4.9041, 52.3676),
+        ("EPSG:2056", 8.5417, 47.3769),
+        ("EPSG:5514", 14.4378, 50.0755),
+        ("+proj=eqdc +lat_0=40 +lon_0=-96 +lat_1=20 +lat_2=60 +ellps=GRS80", -100.0, 45.0),
+        ("+proj=sinu +lon_0=0 +datum=WGS84", 10.0, 45.0),
+        ("+proj=robin +lon_0=0 +datum=WGS84", -73.9857, 40.7484),
+        ("+proj=moll +lon_0=0 +datum=WGS84", 10.0, 45.0),
+        ("+proj=aeqd +lat_0=40 +lon_0=-96 +datum=WGS84", -80.0, 35.0),
+        ("+proj=cass +lat_0=40 +lon_0=-96 +datum=WGS84", -95.0, 41.0),
+        ("+proj=poly +lat_0=40 +lon_0=-96 +datum=WGS84", -95.0, 41.0),
+        ("+proj=eqc +lat_ts=30 +lat_0=0 +lon_0=0 +datum=WGS84", 10.0, 45.0),
+        ("+proj=bonne +lat_1=45 +lon_0=0 +datum=WGS84", 10.0, 40.0),
+        ("+proj=eck4 +lon_0=0 +datum=WGS84", 10.0, 45.0),
+        ("+proj=natearth +lon_0=0 +datum=WGS84", 10.0, 45.0),
+        ("+proj=mill +lon_0=0 +datum=WGS84", 10.0, 45.0),
+    ]
+    for c in cases {
+        let (spec, lon, lat) = c
+        let fwd = Transform.from_specs("EPSG:4326", spec)?
+        let inv = Transform.from_specs(spec, "EPSG:4326")?
+        let xy = Transform.transform_2d(fwd, lon, lat)?
+        let back = Transform.transform_2d(inv, xy.x, xy.y)?
+        assert_near(back.x, lon, 1e-6)
+        assert_near(back.y, lat, 1e-6)
+    }
 }
 
 test "WKT1 parsing (parameter-only and authority) and round-trip" {
@@ -501,7 +1071,7 @@ test "PROJJSON parsing, export, and PROJ4 export round-trip" {
 test "GeoTIFF GeoKeys decode (standard & custom) and encode round-trip" {
     // Standard EPSG:32610 GeoKeyDirectory
     let utm10 = Crs.from_epsg(32610)?
-    let gk = terrio_crs.geokeys.to_geokeys(utm10)
+    let gk = terrio_crs.geokeys.to_geokeys(utm10)?
     let rt = terrio_crs.geokeys.from_geokeys(gk.directory.view_of(), gk.doubles.view_of(), gk.ascii)?
     assert Crs.equivalent(utm10, rt)
 
@@ -519,6 +1089,517 @@ test "GeoTIFF GeoKeys decode (standard & custom) and encode round-trip" {
     let custom_dbl: Vec<f64> = [-123.0, 500000.0, 0.9996]
     let custom_crs = terrio_crs.geokeys.from_geokeys(custom_dir.view_of(), custom_dbl.view_of(), "")?
     assert Crs.equivalent(custom_crs, utm10)
+}
+
+test "parameter-only WKT1/WKT2/PROJJSON/PROJ4/GeoKeys export fidelity without EPSG codes" {
+    // None of these CRSs carry an EPSG id, so every export/reparse exercises full parameter fidelity.
+    let specs: Vec<str> = [
+        "+proj=lcc +lat_0=46.5 +lon_0=3 +lat_1=49 +lat_2=44 +x_0=700000 +y_0=6600000 +ellps=GRS80 +units=m",
+        "+proj=aea +lat_0=23 +lon_0=-96 +lat_1=29.5 +lat_2=45.5 +x_0=0 +y_0=0 +ellps=GRS80 +units=m",
+        "+proj=tmerc +lat_0=49 +lon_0=-2 +k_0=0.9996012717 +x_0=400000 +y_0=-100000 +ellps=airy +units=m",
+        "+proj=lcc +lat_0=36.5 +lon_0=-120.5 +lat_1=38.4333333333333 +lat_2=37.0666666666667 +x_0=2000000.0001016 +y_0=500000.0001016 +ellps=GRS80 +units=us-ft",
+        "+proj=stere +lat_0=-90 +lon_0=0 +lat_ts=-71 +x_0=0 +y_0=0 +ellps=WGS84 +units=m",
+        "+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 +ellps=GRS80 +units=m",
+        "+proj=eqdc +lat_0=40 +lon_0=-96 +lat_1=20 +lat_2=60 +x_0=100000 +y_0=200000 +ellps=GRS80 +units=m",
+        "+proj=somerc +lat_0=46.95240555555556 +lon_0=7.439583333333333 +k_0=1 +x_0=2600000 +y_0=1200000 +ellps=bessel +units=m",
+        "+proj=mod_krovak +lat_0=49.5 +lon_0=24.83333333333333 +k_0=0.9999 +x_0=5000000 +y_0=5000000 +ellps=bessel +units=m",
+        "+proj=omerc +lat_0=4 +lonc=115 +alpha=53.31582047222222 +gamma=53.13010236111111 +k=0.99984 +x_0=590476.87 +y_0=442857.65 +no_uoff +ellps=evrstSS +units=m",
+        "+proj=mill +lon_0=10 +x_0=100 +y_0=200 +ellps=WGS84 +units=m",
+        "+proj=robin +lon_0=-15 +x_0=0 +y_0=0 +ellps=WGS84 +units=m",
+    ]
+    for sp in specs {
+        let orig = Crs.from_proj(sp)?
+        // WKT1 round-trip
+        let w1 = Crs.to_wkt1(orig)
+        let rt1 = Crs.parse(w1)?
+        assert Crs.equivalent(orig, rt1)
+
+        // WKT2 round-trip
+        let w2 = Crs.to_wkt2(orig)
+        let rt2 = Crs.parse(w2)?
+        assert Crs.equivalent(orig, rt2)
+
+        // PROJJSON round-trip (verifies OGC method names, not PROJ short names)
+        let pj = Crs.to_projjson(orig)
+        let rtpj = Crs.parse(pj)?
+        assert Crs.equivalent(orig, rtpj)
+
+        // PROJ4 export fallback (with empty proj_spec) round-trip
+        let no_spec = Crs { proj_spec: "", ..orig.clone() }
+        let p4 = Crs.to_proj4(no_spec)
+        let rtp4 = Crs.parse(p4)?
+        assert Crs.equivalent(orig, rtp4)
+    }
+
+    // Verify mod_krovak exports distinctly from unmodified krovak
+    let mk = Crs.from_proj("+proj=mod_krovak +lat_0=49.5 +lon_0=24.83333333333333 +k_0=0.9999 +ellps=bessel +units=m")?
+    let plain_k = Crs.from_proj("+proj=krovak +lat_0=49.5 +lon_0=24.83333333333333 +k_0=0.9999 +ellps=bessel +units=m")?
+    assert !Crs.equivalent(mk, plain_k)
+    assert Crs.to_wkt1(mk).contains("Krovak_Modified")
+    assert Crs.to_projjson(mk).contains("Krovak Modified")
+    assert Crs.equivalent(mk, Crs.parse(Crs.to_wkt1(mk))?)
+    assert Crs.equivalent(mk, Crs.parse(Crs.to_projjson(mk))?)
+
+    // Custom GeoKeys round-trip for LCC, Albers, Miller, Robinson, and US survey feet
+    let gk_specs: Vec<str> = [
+        "+proj=lcc +lat_0=46.5 +lon_0=3 +lat_1=49 +lat_2=44 +x_0=700000 +y_0=6600000 +ellps=GRS80 +units=m",
+        "+proj=lcc +lat_0=36.5 +lon_0=-120.5 +lat_1=38.4333333333333 +lat_2=37.0666666666667 +x_0=2000000.0001016 +y_0=500000.0001016 +ellps=GRS80 +units=us-ft",
+        "+proj=aea +lat_0=23 +lon_0=-96 +lat_1=29.5 +lat_2=45.5 +x_0=0 +y_0=0 +ellps=GRS80 +units=m",
+        "+proj=mill +lon_0=10 +x_0=100 +y_0=200 +ellps=WGS84 +units=m",
+        "+proj=robin +lon_0=-15 +x_0=0 +y_0=0 +ellps=WGS84 +units=m",
+    ]
+    for sp in gk_specs {
+        let orig = Crs.from_proj(sp)?
+        let gk = terrio_crs.geokeys.to_geokeys(orig)?
+        // Verify GeoKeyDirectory keys are sorted in strictly ascending KeyID order per GeoTIFF 1.1
+        let kcount = gk.directory[3].to_u64()
+        for ki in 1u64..kcount {
+            assert gk.directory[4 + (ki - 1) * 4] < gk.directory[4 + ki * 4]
+        }
+        let rt = terrio_crs.geokeys.from_geokeys(gk.directory.view_of(), gk.doubles.view_of(), gk.ascii)?
+        assert Crs.equivalent(orig, rt)
+    }
+
+    // Verify US survey foot GeoKeys encodes false easting (3082) in US survey feet (~6561666.667), not metres
+    let ca_ft = Crs.from_proj("+proj=lcc +lat_0=36.5 +lon_0=-120.5 +lat_1=38.4333333333333 +lat_2=37.0666666666667 +x_0=2000000.0001016 +y_0=500000.0001016 +ellps=GRS80 +units=us-ft")?
+    let gk_ft = terrio_crs.geokeys.to_geokeys(ca_ft)?
+    let found_fe = false
+    for ki in 0u64..gk_ft.directory[3].to_u64() {
+        let base = 4 + ki * 4
+        if gk_ft.directory[base] == 3082 {
+            let fe_val = gk_ft.doubles[gk_ft.directory[base + 3].to_u64()]
+            assert_near(fe_val, 6561666.667, 1e-3)
+            found_fe = true
+        }
+    }
+    assert found_fe
+
+    // Unsupported GeoKeys projection method (krovak) fails explicitly on encode instead of emitting 32767
+    let bad_gk = try terrio_crs.geokeys.to_geokeys(mk)
+    assert bad_gk.is_err()
+}
+
+test "datum-shift export (PROJ4/WKT2/PROJJSON), compound export, and strict GeoKeys/WKT validation" {
+    let wgs = Crs.from_epsg(4326)?
+
+    // to_proj4 preserves OSGB36 datum shift for EPSG:27700 (not 100m off)
+    let bng = Crs.from_epsg(27700)?
+    let bng_p4 = Crs.to_proj4(bng)
+    assert bng_p4.contains("+towgs84=")
+    let bng_rt = Crs.parse(bng_p4)?
+    let p_bng_orig = Transform.transform_2d(Transform.new(bng, wgs), 530000.0, 180000.0)?
+    let p_bng_rt = Transform.transform_2d(Transform.new(bng_rt, wgs), 530000.0, 180000.0)?
+    assert_near(p_bng_orig.x, p_bng_rt.x, 1e-9)
+    assert_near(p_bng_orig.y, p_bng_rt.y, 1e-9)
+
+    // BoundCRS / +towgs84 (3-param and 7-param) round-trip losslessly across WKT1, WKT2, PROJJSON, and PROJ4
+    let custom_tw_specs: Vec<str> = [
+        "+proj=longlat +a=6378206.4 +rf=294.978698213898 +towgs84=-8,160,176",
+        "+proj=tmerc +lat_0=49 +lon_0=-2 +k_0=0.9996012717 +x_0=400000 +y_0=-100000 +ellps=airy +towgs84=446.448,-125.157,542.06,0.15,0.247,0.842,-20.489 +units=m",
+    ]
+    for sp in custom_tw_specs {
+        let orig = Crs.from_proj(sp)?
+        let w1 = Crs.to_wkt1(orig)
+        assert Crs.equivalent(orig, Crs.parse(w1)?)
+        let w2 = Crs.to_wkt2(orig)
+        assert w2.starts_with("BOUNDCRS[")
+        assert Crs.equivalent(orig, Crs.parse(w2)?)
+        let pj = Crs.to_projjson(orig)
+        assert pj.contains("\"BoundCRS\"")
+        assert Crs.equivalent(orig, Crs.parse(pj)?)
+        let p4 = Crs.to_proj4(orig)
+        assert p4.contains("+towgs84=")
+        assert Crs.equivalent(orig, Crs.parse(p4)?)
+    }
+
+    // Compound CRS export (EPSG:7415 projected+vertical and EPSG:9289 geographic+vertical):
+    // compound EPSG code is placed only on the outer wrapper, never on the inner horizontal CRS or GeoKey 3072.
+    let c7415 = Crs.from_epsg(7415)?
+    let w1_7415 = Crs.to_wkt1(c7415)
+    assert w1_7415.starts_with("COMPD_CS[")
+    assert !w1_7415.contains("AXIS[\"Northing\",NORTH],AUTHORITY[\"EPSG\",\"7415\"]")
+    assert Crs.equivalent(c7415, Crs.parse(w1_7415)?)
+
+    let w2_7415 = Crs.to_wkt2(c7415)
+    assert w2_7415.starts_with("COMPOUNDCRS[")
+    assert !w2_7415.contains("ORDER[2],LENGTHUNIT[\"metre\",1]],ID[\"EPSG\",7415],VERTCRS")
+    assert Crs.equivalent(c7415, Crs.parse(w2_7415)?)
+
+    let pj_7415 = Crs.to_projjson(c7415)
+    assert pj_7415.contains("\"CompoundCRS\"")
+    assert Crs.equivalent(c7415, Crs.parse(pj_7415)?)
+
+    let gk_7415 = terrio_crs.geokeys.to_geokeys(c7415)?
+    for ki in 0u64..gk_7415.directory[3].to_u64() {
+        let base = 4 + ki * 4
+        if gk_7415.directory[base] == 3072 {
+            // Compound code 7415 must NOT be written into ProjectedCSTypeGeoKey 3072
+            assert gk_7415.directory[base + 3] == 32767
+        }
+    }
+    let gk_7415_rt = terrio_crs.geokeys.from_geokeys(gk_7415.directory.view_of(), gk_7415.doubles.view_of(), gk_7415.ascii)?
+    assert gk_7415_rt.vertical.is_some()
+
+    let c9289 = Crs.from_epsg(9289)?
+    assert Crs.equivalent(c9289, Crs.parse(Crs.to_wkt1(c9289))?)
+    assert Crs.equivalent(c9289, Crs.parse(Crs.to_wkt2(c9289))?)
+    assert Crs.equivalent(c9289, Crs.parse(Crs.to_projjson(c9289))?)
+
+    // Unknown GeoKeys linear/angular unit codes fail explicitly instead of silently defaulting to metres/degrees
+    let empty_dbl: Vec<f64> = []
+    let bad_lin_dir: Vec<u16> = [
+        1, 1, 0, 5,
+        1024, 0, 1, 1,
+        2048, 0, 1, 4326,
+        3072, 0, 1, 32767,
+        3075, 0, 1, 1,
+        3076, 0, 1, 9999,
+    ]
+    assert (try terrio_crs.geokeys.from_geokeys(bad_lin_dir.view_of(), empty_dbl.view_of(), "")).is_err()
+
+    let bad_ang_dir: Vec<u16> = [
+        1, 1, 0, 3,
+        1024, 0, 1, 2,
+        2048, 0, 1, 32767,
+        2054, 0, 1, 9999,
+    ]
+    assert (try terrio_crs.geokeys.from_geokeys(bad_ang_dir.view_of(), empty_dbl.view_of(), "")).is_err()
+
+    // WKT trailing garbage after root node is rejected
+    let wkt_trailing = "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]] EXTRA"
+    assert (try Crs.parse(wkt_trailing)).is_err()
+
+    // WKT and PROJJSON EPSG-coded inputs with an unmapped method fall back to catalog CRS
+    let pj_unmapped = """
+    {"type":"ProjectedCRS","name":"LO31","base_crs":{"type":"GeographicCRS","name":"Hartebeesthoek94","datum":{"name":"Hartebeesthoek94","ellipsoid":{"semi_major_axis":6378137,"inverse_flattening":298.257223563}}},"conversion":{"name":"TM South","method":{"name":"Transverse Mercator (South Orientated)"},"parameters":[]},"id":{"authority":"EPSG","code":2054}}
+    """
+    let c_2054_pj = Crs.parse(pj_unmapped)?
+    assert c_2054_pj.epsg == .Some(2054)
+
+    let wkt_unmapped = """
+    PROJCRS["LO31",BASEGEOGCRS["Hartebeesthoek94",DATUM["Hartebeesthoek94",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]]],CONVERSION["TM South",METHOD["Transverse Mercator (South Orientated)"]],CS[Cartesian,2],AXIS["westing",west,ORDER[1],LENGTHUNIT["metre",1]],AXIS["southing",south,ORDER[2],LENGTHUNIT["metre",1]],ID["EPSG",2054]]
+    """
+    let c_2054_wkt = Crs.parse(wkt_unmapped)?
+    assert c_2054_wkt.epsg == .Some(2054)
+
+    // Missing base CRS / datum fails explicitly instead of silently defaulting to WGS 84
+    let wkt_no_base = "PROJCS[\"NoBase\",PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"central_meridian\",0],UNIT[\"metre\",1]]"
+    assert (try Crs.parse(wkt_no_base)).is_err()
+    let pj_no_base = "{\"type\":\"ProjectedCRS\",\"name\":\"NoBase\",\"conversion\":{\"name\":\"TM\",\"method\":{\"name\":\"Transverse Mercator\"},\"parameters\":[]}}"
+    assert (try Crs.parse(pj_no_base)).is_err()
+
+    // WKT nesting depth cap (> 64 nested nodes fails cleanly)
+    let deep_wkt = "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]]]"
+    for _ in 0u64..70 {
+        deep_wkt = "BOUNDCRS[SOURCECRS[$deep_wkt]]"
+    }
+    assert (try Crs.parse(deep_wkt)).is_err()
+
+    // GeoKeys invalid ellipsoid (a <= 0, rf < 0, non-finite) and unknown vertical code fail explicitly
+    let bad_ell_dir: Vec<u16> = [
+        1, 1, 0, 5,
+        1024, 0, 1, 2,
+        2048, 0, 1, 32767,
+        2057, 34736, 1, 0,
+        2059, 34736, 1, 1,
+        1026, 34737, 0, 0,
+    ]
+    let bad_ell_dbl_neg: Vec<f64> = [-6378137.0, 298.257]
+    assert (try terrio_crs.geokeys.from_geokeys(bad_ell_dir.view_of(), bad_ell_dbl_neg.view_of(), "")).is_err()
+    let sphere_ell_dbl: Vec<f64> = [6378137.0, 0.0]
+    let c_sph = terrio_crs.geokeys.from_geokeys(bad_ell_dir.view_of(), sphere_ell_dbl.view_of(), "")?
+    assert c_sph.ell.es == 0.0
+
+    let bad_vcs_dir: Vec<u16> = [
+        1, 1, 0, 3,
+        1024, 0, 1, 1,
+        3072, 0, 1, 32610,
+        4096, 0, 1, 31999,
+    ]
+    assert (try terrio_crs.geokeys.from_geokeys(bad_vcs_dir.view_of(), empty_dbl.view_of(), "")).is_err()
+
+    // Krovak +czech preserves sign across WKT1, WKT2, and PROJJSON round-trips
+    let kr_cz = Crs.from_proj("+proj=krovak +czech +lat_0=49.5 +lon_0=24.83333333333333 +k_0=0.9999 +x_0=1000 +y_0=2000 +ellps=bessel +units=m")?
+    assert Crs.equivalent(kr_cz, Crs.parse(Crs.to_wkt1(kr_cz))?)
+    assert Crs.equivalent(kr_cz, Crs.parse(Crs.to_wkt2(kr_cz))?)
+    assert Crs.equivalent(kr_cz, Crs.parse(Crs.to_projjson(kr_cz))?)
+
+    // Foreign 1SP LCC without explicit standard parallels defaults lat_1=lat_2=lat_0
+    let wkt_lcc1sp = """
+    PROJCS["LCC 1SP",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Lambert_Conformal_Conic_1SP"],PARAMETER["latitude_of_origin",45],PARAMETER["central_meridian",3],PARAMETER["scale_factor",0.9998],PARAMETER["false_easting",500000],PARAMETER["false_northing",500000],UNIT["metre",1]]
+    """
+    let c_lcc1 = Crs.parse(wkt_lcc1sp)?
+    let p_lcc1 = Transform.transform_2d(Transform.new(wgs, c_lcc1), 3.0, 45.0)?
+    assert_near(p_lcc1.x, 500000.0, 1e-4)
+    assert_near(p_lcc1.y, 500000.0, 1e-4)
+
+    // EPSG-coded WKT/PROJJSON with invalid unit still fails (errors are not swallowed by catalog fallback)
+    let pj_epsg_bad_unit = """
+    {"type":"ProjectedCRS","name":"Bad Unit EPSG","base_crs":{"type":"GeographicCRS","name":"WGS 84","datum":{"name":"WGS 84","ellipsoid":{"semi_major_axis":6378137,"inverse_flattening":298.257223563}}},"conversion":{"name":"TM","method":{"name":"Transverse Mercator"},"parameters":[{"name":"False easting","value":500000,"unit":"furlong"}]},"id":{"authority":"EPSG","code":32610}}
+    """
+    assert (try Crs.parse(pj_epsg_bad_unit)).is_err()
+
+    // Modified compound WKT clears stale compound EPSG code
+    let wkt_comp_mod = """
+    COMPD_CS["Modified 7415",PROJCS["RD New Mod",GEOGCS["Amersfoort",DATUM["Amersfoort",SPHEROID["Bessel 1841",6377397.155,299.1528128]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Oblique_Stereographic"],PARAMETER["latitude_of_origin",52.15616055555555],PARAMETER["central_meridian",5.38763888888889],PARAMETER["scale_factor",0.9999079],PARAMETER["false_easting",999999],PARAMETER["false_northing",463000],UNIT["metre",1]],VERT_CS["NAP height",VERT_DATUM["NAP",2005],UNIT["metre",1],AXIS["Gravity-related height",UP]],AUTHORITY["EPSG","7415"]]
+    """
+    let c_comp_mod = Crs.parse(wkt_comp_mod)?
+    assert c_comp_mod.epsg.is_none()
+    assert_near(c_comp_mod.x0, 999999.0, 1e-4)
+
+    // GeoKeys preserves non-degree geographic angular units (grad: to_deg=0.9) on encode/decode round-trip
+    let grad_geog = Crs.from_proj("+proj=longlat +ellps=GRS80 +to_deg=0.9")?
+    let gk_grad = terrio_crs.geokeys.to_geokeys(grad_geog)?
+    let gk_grad_rt = terrio_crs.geokeys.from_geokeys(gk_grad.directory.view_of(), gk_grad.doubles.view_of(), gk_grad.ascii)?
+    assert Crs.equivalent(grad_geog, gk_grad_rt)
+
+    // PROJJSON GeographicCRS reads axis direction (east-first preserves north_east_axes=false)
+    let pj_crs84 = """
+    {"type":"GeographicCRS","name":"LonLat","datum":{"name":"WGS 84","ellipsoid":{"semi_major_axis":6378137,"inverse_flattening":298.257223563}},"coordinate_system":{"subtype":"ellipsoidal","axis":[{"name":"Longitude","direction":"east","unit":"degree"},{"name":"Latitude","direction":"north","unit":"degree"}]},"id":{"authority":"EPSG","code":4326}}
+    """
+    let c_lonlat = Crs.parse(pj_crs84)?
+    assert !Crs.has_north_east_axis_order(c_lonlat)
+}
+
+test "WKT/PROJJSON/GeoKeys edge cases: wag4/wag5, geos sweep=x, geocent, grad+pm, axis order, polar stere, LAEA, strict errors" {
+    let wgs = Crs.from_epsg(4326)?
+
+    // wag4, wag5, and geos +sweep=x round-trip distinctly across WKT1, WKT2, and PROJJSON
+    let extra_specs: Vec<str> = [
+        "+proj=wag4 +lon_0=10 +x_0=100 +y_0=200 +ellps=WGS84 +units=m",
+        "+proj=wag5 +lon_0=-20 +x_0=0 +y_0=0 +ellps=WGS84 +units=m",
+        "+proj=geos +h=35785831 +lon_0=0 +sweep=x +ellps=WGS84 +units=m",
+        "+proj=tmerc +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +ellps=WGS84 +axis=wsu +units=m",
+        "+proj=stere +lat_0=-90 +lon_0=15 +lat_ts=-71 +x_0=0 +y_0=0 +ellps=WGS84 +units=m",
+    ]
+    for sp in extra_specs {
+        let orig = Crs.from_proj(sp)?
+        assert Crs.equivalent(orig, Crs.parse(Crs.to_wkt1(orig))?)
+        assert Crs.equivalent(orig, Crs.parse(Crs.to_wkt2(orig))?)
+        assert Crs.equivalent(orig, Crs.parse(Crs.to_projjson(orig))?)
+    }
+    let wag4 = Crs.from_proj("+proj=wag4 +ellps=WGS84")?
+    let moll = Crs.from_proj("+proj=moll +ellps=WGS84")?
+    assert !Crs.equivalent(wag4, moll)
+
+    // Geocentric WKT1, WKT2 (GEODCRS Cartesian), PROJJSON, and GeoKeys (including ft and towgs84)
+    let gc_pm = Crs.from_proj("+proj=geocent +ellps=airy +pm=2.33722917 +towgs84=1,2,3 +units=ft")?
+    assert Crs.equivalent(gc_pm, Crs.parse(Crs.to_wkt1(gc_pm))?)
+    assert Crs.equivalent(gc_pm, Crs.parse(Crs.to_wkt2(gc_pm))?)
+    assert Crs.equivalent(gc_pm, Crs.parse(Crs.to_projjson(gc_pm))?)
+    let gc_ft = Crs.from_proj("+proj=geocent +ellps=WGS84 +pm=2.33722917 +units=ft")?
+    let gk_gc = terrio_crs.geokeys.to_geokeys(gc_ft)?
+    let gc_rt = terrio_crs.geokeys.from_geokeys(gk_gc.directory.view_of(), gk_gc.doubles.view_of(), gk_gc.ascii)?
+    assert Crs.equivalent(gc_ft, gc_rt)
+
+    // GeoKeys rejects user-defined CRS missing both 2048 and ellipsoid keys, and rejects 2057 without 2058/2059
+    let no_ell_dir: Vec<u16> = [1, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 32767]
+    let empty_d: Vec<f64> = []
+    assert (try terrio_crs.geokeys.from_geokeys(no_ell_dir.view_of(), empty_d.view_of(), "")).is_err()
+    let half_ell_dir: Vec<u16> = [1, 1, 0, 3, 1024, 0, 1, 2, 2048, 0, 1, 32767, 2057, 34736, 1, 0]
+    let half_ell_d: Vec<f64> = [6378137.0]
+    assert (try terrio_crs.geokeys.from_geokeys(half_ell_dir.view_of(), half_ell_d.view_of(), "")).is_err()
+
+    // Grad geographic CRS with non-zero prime meridian round-trips across WKT1, WKT2, PROJJSON, and GeoKeys
+    let grad_pm = Crs.from_proj("+proj=longlat +ellps=GRS80 +to_deg=0.9 +pm=10")?
+    assert Crs.equivalent(grad_pm, Crs.parse(Crs.to_wkt1(grad_pm))?)
+    assert Crs.equivalent(grad_pm, Crs.parse(Crs.to_wkt2(grad_pm))?)
+    assert Crs.equivalent(grad_pm, Crs.parse(Crs.to_projjson(grad_pm))?)
+    let gk_gpm = terrio_crs.geokeys.to_geokeys(grad_pm)?
+    let gpm_rt = terrio_crs.geokeys.from_geokeys(gk_gpm.directory.view_of(), gk_gpm.doubles.view_of(), gk_gpm.ascii)?
+    assert Crs.equivalent(grad_pm, gpm_rt)
+
+    // Lon-first geographic CRS keeps north_east_axes=false through WKT2 and PROJJSON
+    let lon_first = Crs.from_proj("+proj=longlat +ellps=WGS84")?
+    assert !Crs.has_north_east_axis_order(Crs.parse(Crs.to_wkt2(lon_first))?)
+    assert !Crs.has_north_east_axis_order(Crs.parse(Crs.to_projjson(lon_first))?)
+
+    // 3D geographic CRS (EPSG:4979) emits CS[ellipsoidal,3] in WKT2 and 3 axes in PROJJSON
+    let c4979 = Crs.from_epsg(4979)?
+    assert Crs.to_wkt2(c4979).contains("CS[ellipsoidal,3]")
+    assert Crs.to_projjson(c4979).contains("Ellipsoidal height")
+
+    // Explicit zero BoundCRS replaces EPSG:27700's non-zero OSGB36 shift
+    let wkt_zero_bound = """
+    BOUNDCRS[SOURCECRS[PROJCRS["BNG",ID["EPSG",27700]]],TARGETCRS[GEOGCRS["WGS 84",ID["EPSG",4326]]],ABRIDGEDTRANSFORMATION["Zero",METHOD["Geocentric translations (geog2D domain)",ID["EPSG",9603]],PARAMETER["X-axis translation",0],PARAMETER["Y-axis translation",0],PARAMETER["Z-axis translation",0]]]
+    """
+    let c_zb = Crs.parse(wkt_zero_bound)?
+    let bng = Crs.from_epsg(27700)?
+    let p_zb = Transform.transform_2d(Transform.new(c_zb, wgs), 530000.0, 180000.0)?
+    let p_bng = Transform.transform_2d(Transform.new(bng, wgs), 530000.0, 180000.0)?
+    // Zero shift differs from OSGB36 7-param shift by ~100m (~0.0015 deg)
+    assert std.f64.abs(p_zb.x - p_bng.x) > 5e-4
+
+    // GeoKeys: Polar Stereographic CT 15 (3081=-71, 3095=15), LAEA CT 10 with center keys, and GeogEllipsoidGeoKey 2056
+    let ps_orig = Crs.from_proj("+proj=stere +lat_0=-90 +lon_0=15 +lat_ts=-71 +x_0=0 +y_0=0 +ellps=WGS84 +units=m")?
+    let gk_ps = terrio_crs.geokeys.to_geokeys(ps_orig)?
+    let ps_rt = terrio_crs.geokeys.from_geokeys(gk_ps.directory.view_of(), gk_ps.doubles.view_of(), gk_ps.ascii)?
+    assert Crs.equivalent(ps_orig, ps_rt)
+
+    let laea_dir: Vec<u16> = [
+        1, 1, 0, 8,
+        1024, 0, 1, 1,
+        2048, 0, 1, 32767,
+        2056, 0, 1, 7019,
+        3072, 0, 1, 32767,
+        3075, 0, 1, 10,
+        3088, 34736, 1, 0,
+        3089, 34736, 1, 1,
+        3090, 34736, 1, 2,
+    ]
+    let laea_dbl: Vec<f64> = [10.0, 52.0, 4321000.0]
+    let c_laea_gk = terrio_crs.geokeys.from_geokeys(laea_dir.view_of(), laea_dbl.view_of(), "")?
+    let ref_laea = Crs.from_proj("+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=0 +ellps=GRS80 +units=m")?
+    assert Crs.equivalent(c_laea_gk, ref_laea)
+
+    // Strict rejection tests: non-numeric PARAMETER, truncated GeoKeys doubles, custom vertical in to_geokeys, omerc +no_uoff in to_geokeys
+    let wkt_bad_param = "PROJCS[\"Bad\",GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]],PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"false_easting\",\"500000\"],UNIT[\"metre\",1]]"
+    assert (try Crs.parse(wkt_bad_param)).is_err()
+
+    let trunc_dir: Vec<u16> = [
+        1, 1, 0, 3,
+        1024, 0, 1, 2,
+        2048, 0, 1, 4326,
+        2062, 34736, 7, 0,
+    ]
+    let short_dbl: Vec<f64> = [1.0, 2.0, 3.0]
+    assert (try terrio_crs.geokeys.from_geokeys(trunc_dir.view_of(), short_dbl.view_of(), "")).is_err()
+
+    let custom_v = Crs {
+        vertical: .Some(VerticalSpec { code: 0, name: "Custom Height", datum: 0, to_meter: 1.0, down: false })
+        ..wgs.clone()
+    }
+    assert (try terrio_crs.geokeys.to_geokeys(custom_v)).is_err()
+
+    let omerc_no_uoff = Crs.from_proj("+proj=omerc +lat_0=4 +lonc=115 +alpha=53.31582047222222 +gamma=53.13010236111111 +k=0.99984 +x_0=590476.87 +y_0=442857.65 +no_uoff +ellps=evrstSS +units=m")?
+    assert (try terrio_crs.geokeys.to_geokeys(omerc_no_uoff)).is_err()
+
+    // Pseudo-Mercator (EPSG:3857) with WGS 84 ellipsoidal datum uses spherical Mercator (+R=6378137) in WKT and PROJJSON
+    let merc3857 = Crs.from_epsg(3857)?
+    let wkt_3857 = """
+    PROJCRS["WGS 84 / Pseudo-Mercator",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],ID["EPSG",4326]],CONVERSION["Popular Visualisation Pseudo-Mercator",METHOD["Popular Visualisation Pseudo Mercator"],PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["Longitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["False easting",0,LENGTHUNIT["metre",1]],PARAMETER["False northing",0,LENGTHUNIT["metre",1]]],CS[Cartesian,2],AXIS["easting (X)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["northing (Y)",north,ORDER[2],LENGTHUNIT["metre",1]]]
+    """
+    let c_wkt_3857 = Crs.parse(wkt_3857)?
+    assert Crs.equivalent(c_wkt_3857, merc3857)
+
+    let pj_3857 = """
+    {"type":"ProjectedCRS","name":"WGS 84 / Pseudo-Mercator","base_crs":{"type":"GeographicCRS","name":"WGS 84","datum":{"name":"WGS 84","ellipsoid":{"semi_major_axis":6378137,"inverse_flattening":298.257223563}},"id":{"authority":"EPSG","code":4326}},"conversion":{"name":"Pseudo-Mercator","method":{"name":"Popular Visualisation Pseudo Mercator"},"parameters":[{"name":"Latitude of natural origin","value":0,"unit":"degree"},{"name":"Longitude of natural origin","value":0,"unit":"degree"},{"name":"False easting","value":0,"unit":"metre"},{"name":"False northing","value":0,"unit":"metre"}]}}
+    """
+    let c_pj_3857 = Crs.parse(pj_3857)?
+    assert Crs.equivalent(c_pj_3857, merc3857)
+}
+
+test "WKT2 and PROJJSON parameter unit conversion, BoundCRS shifts, depth cap, and authority precedence" {
+    let wgs = Crs.from_epsg(4326)?
+    let utm10 = Crs.from_epsg(32610)?
+
+    // WKT2 PARAMETER units: grad (100 grad = 90 deg -> -136.6666666667 grad = -123 deg) and foot (false easting)
+    let wkt2_units = """
+    PROJCRS["Custom Units",BASEGEOGCRS["WGS 84",DATUM["WGS 84",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]]],CONVERSION["TM",METHOD["Transverse Mercator"],PARAMETER["Latitude of natural origin",0,ANGLEUNIT["grad",0.015707963267948967]],PARAMETER["Longitude of natural origin",-136.66666666666666,ANGLEUNIT["grad",0.015707963267948967]],PARAMETER["Scale factor at natural origin",0.9996,SCALEUNIT["unity",1]],PARAMETER["False easting",1640419.9475065616,LENGTHUNIT["foot",0.3048]],PARAMETER["False northing",0,LENGTHUNIT["metre",1]]],CS[Cartesian,2],AXIS["easting",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["northing",north,ORDER[2],LENGTHUNIT["metre",1]]]
+    """
+    let c_u1 = Crs.parse(wkt2_units)?
+    assert Crs.equivalent(c_u1, utm10)
+
+    // PROJJSON parameter units: grad & US survey foot & LinearUnit object
+    let pj_units = """
+    {"type":"ProjectedCRS","name":"Custom PJ Units","base_crs":{"name":"WGS 84","datum":{"name":"WGS 84","ellipsoid":{"semi_major_axis":6378137,"inverse_flattening":298.257223563}}},"conversion":{"name":"TM","method":{"name":"Transverse Mercator"},"parameters":[{"name":"Latitude of natural origin","value":0,"unit":"grad"},{"name":"Longitude of natural origin","value":-136.66666666666666,"unit":"grad"},{"name":"Scale factor at natural origin","value":0.9996,"unit":"unity"},{"name":"False easting","value":1640416.6666666667,"unit":"US survey foot"},{"name":"False northing","value":0,"unit":{"type":"LinearUnit","name":"metre","conversion_factor":1}}]}}
+    """
+    let c_u2 = Crs.parse(pj_units)?
+    assert Crs.equivalent(c_u2, utm10)
+
+    // Unsupported PROJJSON parameter unit fails explicitly
+    let pj_bad_unit = """
+    {"type":"ProjectedCRS","name":"Bad Unit","base_crs":{"name":"WGS 84","datum":{"name":"WGS 84","ellipsoid":{"semi_major_axis":6378137,"inverse_flattening":298.257223563}}},"conversion":{"name":"TM","method":{"name":"Transverse Mercator"},"parameters":[{"name":"False easting","value":500000,"unit":"furlong"}]}}
+    """
+    let err_unit = try Crs.parse(pj_bad_unit)
+    assert err_unit.is_err()
+
+    // WKT2 BOUNDCRS preserves Helmert transformation (NAD27-like shift -8, 160, 176)
+    let wkt_bound = """
+    BOUNDCRS[SOURCECRS[GEOGCRS["NAD27",DATUM["NAD27",ELLIPSOID["Clarke 1866",6378206.4,294.978698213898,LENGTHUNIT["metre",1]]],CS[ellipsoidal,2],AXIS["lat",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],AXIS["lon",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]]]],TARGETCRS[GEOGCRS["WGS 84",ID["EPSG",4326]]],ABRIDGEDTRANSFORMATION["NAD27 to WGS 84",METHOD["Geocentric translations (geog2D domain)",ID["EPSG",9603]],PARAMETER["X-axis translation",-8,LENGTHUNIT["metre",1]],PARAMETER["Y-axis translation",160,LENGTHUNIT["metre",1]],PARAMETER["Z-axis translation",176,LENGTHUNIT["metre",1]]]]
+    """
+    let c_bwkt = Crs.parse(wkt_bound)?
+    let ref_nad27 = Crs.from_proj("+proj=longlat +a=6378206.4 +rf=294.978698213898 +towgs84=-8,160,176")?
+    let p_bwkt = Transform.transform_2d(Transform.new(c_bwkt, wgs), -100.0, 40.0)?
+    let p_ref = Transform.transform_2d(Transform.new(ref_nad27, wgs), -100.0, 40.0)?
+    assert_near(p_bwkt.x, p_ref.x, 1e-9)
+    assert_near(p_bwkt.y, p_ref.y, 1e-9)
+    // Shift must NOT be zero (~40-100m difference from unshifted Clarke 1866)
+    assert std.f64.abs(p_bwkt.x - (-100.0)) > 1e-4
+
+    // PROJJSON BoundCRS preserves Helmert transformation and rejects unsupported methods
+    let pj_bound = """
+    {"type":"BoundCRS","source_crs":{"type":"GeographicCRS","name":"NAD27","datum":{"name":"NAD27","ellipsoid":{"semi_major_axis":6378206.4,"inverse_flattening":294.978698213898}}},"target_crs":{"type":"GeographicCRS","name":"WGS 84","id":{"authority":"EPSG","code":4326}},"transformation":{"name":"NAD27 to WGS 84","method":{"name":"Geocentric translations (geog2D domain)","id":{"authority":"EPSG","code":9603}},"parameters":[{"name":"X-axis translation","value":-8,"unit":"metre"},{"name":"Y-axis translation","value":160,"unit":"metre"},{"name":"Z-axis translation","value":176,"unit":"metre"}]}}
+    """
+    let c_bpj = Crs.parse(pj_bound)?
+    let p_bpj = Transform.transform_2d(Transform.new(c_bpj, wgs), -100.0, 40.0)?
+    assert_near(p_bpj.x, p_ref.x, 1e-9)
+    assert_near(p_bpj.y, p_ref.y, 1e-9)
+
+    let pj_bound_ntv2 = """
+    {"type":"BoundCRS","source_crs":{"type":"GeographicCRS","name":"NAD27","id":{"authority":"EPSG","code":4267}},"target_crs":{"type":"GeographicCRS","name":"WGS 84","id":{"authority":"EPSG","code":4326}},"transformation":{"name":"NTv2","method":{"name":"NTv2"},"parameters":[]}}
+    """
+    let err_ntv2 = try Crs.parse(pj_bound_ntv2)
+    assert err_ntv2.is_err()
+
+    // PROJJSON unbounded recursion guard (> 64 nested BoundCRS fails cleanly)
+    let deep = "{\"type\":\"GeographicCRS\",\"id\":{\"authority\":\"EPSG\",\"code\":4326}}"
+    for _ in 0u64..70 {
+        deep = "{\"type\":\"BoundCRS\",\"source_crs\":$deep,\"transformation\":{\"method\":{\"name\":\"Geocentric translations\"},\"parameters\":[]}}"
+    }
+    let err_deep = try Crs.parse(deep)
+    assert err_deep.is_err()
+
+    // Authority code does NOT silently override modified explicit parameters
+    let wkt_mod = """
+    PROJCRS["Modified UTM 10N",BASEGEOGCRS["WGS 84",DATUM["WGS 84",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]]],CONVERSION["TM",METHOD["Transverse Mercator"],PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["Longitude of natural origin",-123,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["Scale factor at natural origin",0.9996,SCALEUNIT["unity",1]],PARAMETER["False easting",600000,LENGTHUNIT["metre",1]],PARAMETER["False northing",0,LENGTHUNIT["metre",1]]],CS[Cartesian,2],AXIS["easting",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["northing",north,ORDER[2],LENGTHUNIT["metre",1]],ID["EPSG",32610]]
+    """
+    let c_mod = Crs.parse(wkt_mod)?
+    assert_near(c_mod.x0, 600000.0, 1e-6)
+    assert !Crs.equivalent(c_mod, utm10)
+
+    // WKT with whitespace between keyword and '[' parses cleanly
+    let wkt_ws = "GEOGCS [\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]]"
+    let c_ws = Crs.parse(wkt_ws)?
+    assert Crs.equivalent(c_ws, wgs)
+
+    // Compound WKT VERT_CS infers vertical down from AXIS direction rather than name alone
+    let wkt_vert_down = """
+    COMPD_CS["Test Down",PROJCS["UTM 10N",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",-123],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1]],VERT_CS["Custom Sounding",VERT_DATUM["Datum",2005],UNIT["metre",1],AXIS["Vertical",DOWN]]]
+    """
+    let c_vd = Crs.parse(wkt_vert_down)?
+    let .Some(vs) = c_vd.vertical else { assert false; return }
+    assert vs.down
+
+    // GeoKeys: projected EPSG (32610) with GeogTOWGS84GeoKey (2062) preserves UTM and applies TOWGS84
+    let gk_pcs_tw_dir: Vec<u16> = [
+        1, 1, 0, 4,
+        1024, 0, 1, 1,
+        2048, 0, 1, 4326,
+        3072, 0, 1, 32610,
+        2062, 34736, 3, 0,
+    ]
+    let gk_pcs_tw_dbl: Vec<f64> = [100.0, -50.0, 25.0]
+    let c_gk_tw = terrio_crs.geokeys.from_geokeys(gk_pcs_tw_dir.view_of(), gk_pcs_tw_dbl.view_of(), "")?
+    assert !c_gk_tw.is_geographic
+    assert c_gk_tw.ops.len() == 1
+    let p_gk_tw = Transform.transform_2d(Transform.new(c_gk_tw, wgs), 500000.0, 4000000.0)?
+    let p_utm_plain = Transform.transform_2d(Transform.new(utm10, wgs), 500000.0, 4000000.0)?
+    // Must stay near UTM 10N (~-123, ~36.14), shifted by ~100m, NOT decoded as EPSG:4326!
+    assert_near(p_gk_tw.x, p_utm_plain.x, 0.01)
+    assert_near(p_gk_tw.y, p_utm_plain.y, 0.01)
+    assert std.f64.abs(p_gk_tw.x - p_utm_plain.x) > 1e-5
+
+    // GeoKeys: user-defined PCS (3072=32767) missing ProjCoordTransGeoKey (3075) fails instead of falling back to GCS
+    let gk_missing_ct: Vec<u16> = [
+        1, 1, 0, 3,
+        1024, 0, 1, 1,
+        2048, 0, 1, 4326,
+        3072, 0, 1, 32767,
+    ]
+    let empty_dbl: Vec<f64> = []
+    let err_missing_ct = try terrio_crs.geokeys.from_geokeys(gk_missing_ct.view_of(), empty_dbl.view_of(), "")
+    assert err_missing_ct.is_err()
 }
 
 test "Tier 4 projections (ob_tran, tmerczoned, gnom, vandg, wintri, wink1, wink2, gall, gstmerc) match terrio" {
@@ -746,7 +1827,7 @@ test "NTv2 (.gsb) and DEFLATE GeoTIFF (.tif) shift grids via MemFs and transform
         let grids = terrio_crs.grid.load_dir("/grids")?
         assert grids.contains("test.gsb")
 
-        // Verify direct NTv2 forward + Newton inverse round-trip
+        // Verify direct NTv2 forward + inverse round-trip
         let .Some(gv) = grids.get_view("test.gsb") else { assert false; return }
         let g = gv.to_owned()
         let lam = terrio_crs.math.deg_to_rad(0.5)

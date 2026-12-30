@@ -9,8 +9,8 @@ priv fn usage_text() -> str {
 
     Usage:
       terrio-crs <SRC> --to <DST> [--epoch <YEAR>] [--grid-dir <DIR>] [--authority-order] <X> <Y> [Z]
-      terrio-crs <SRC> --to <DST> --bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>
-      terrio-crs <SRC> --to <DST>              (reads `x y [z]` lines from stdin)
+      terrio-crs <SRC> --to <DST> [--grid-dir <DIR>] --bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>
+      terrio-crs <SRC> --to <DST> [--epoch <YEAR>] [--grid-dir <DIR>] (reads `x y [z]` lines from stdin)
       terrio-crs --info <CRS>                  (inspect a CRS definition)
       terrio-crs --identify <CRS>              (match an untagged CRS to an EPSG code)
       terrio-crs --to-wkt1 <CRS>               (export CRS as WKT1)
@@ -27,6 +27,10 @@ priv fn usage_text() -> str {
       terrio-crs EPSG:4326 --to ESRI:54030 -73.9857 40.7484
       terrio-crs IAU:49900 --to "+proj=merc +R=3396190" 10 20
       terrio-crs --identify "+proj=utm +zone=10 +datum=WGS84 +units=m"
+
+    Notes:
+      Compound CRS vertical components convert linear units and up/down orientation;
+      geoid / vertical datum shifts require a loaded shift grid via --grid-dir.
     """
 }
 
@@ -37,7 +41,7 @@ priv fn list_text() -> str {
       2,591 ESRI CRSs (ESRI:<code>) + 757 datum ops
       2,201 IAU 2015 planetary CRSs (IAU:<code> / IAU_2015:<code>)
 
-    Supported +proj= methods (37):
+    Supported +proj= methods (41):
       longlat, geocent, merc, tmerc, utm, lcc, aea, stere, eqdc, laea, sterea,
       somerc, cass, poly, eqc, sinu, bonne, mill, cea, eqearth, omerc, krovak,
       mod_krovak, aeqd, ortho, geos, robin, eck4, natearth, moll, wag4, wag5,
@@ -91,7 +95,7 @@ pub fn format_crs_info(c: Crs) -> str {
     }
     if c.vertical is .Some(v) {
         let dir = if v.down { "down" } else { "up" }
-        out.push("Vertical:  ${v.name} (EPSG:${v.code}, $dir)\n")
+        out.push("Vertical:  ${v.name} (EPSG:${v.code}, $dir, vertical datum shift not applied)\n")
     }
     out
 }
@@ -146,6 +150,10 @@ priv fn parse_coord_arg(s: str, label: str) -> f64 fails { terrio_crs.proj.CrsEr
 
 /// Transform whitespace-separated `x y [z]` coordinate lines using `tf`.
 pub fn transform_lines(tf: Transform, input: str) -> str fails { terrio_crs.proj.CrsError } {
+    transform_lines_with_epoch(tf, input, .None)?
+}
+
+priv fn transform_lines_with_epoch(tf: Transform, input: str, epoch_opt: Option<f64>) -> str fails { terrio_crs.proj.CrsError } {
     let out = ""
     let lines = input.lines()
     for raw in lines {
@@ -170,7 +178,7 @@ pub fn transform_lines(tf: Transform, input: str) -> str fails { terrio_crs.proj
         } else {
             .None
         }
-        out.push(format_point_line(tf, x, y, z_opt, .None, Map.new())?)
+        out.push(format_point_line(tf, x, y, z_opt, epoch_opt, Map.new())?)
     }
     out
 }
@@ -236,7 +244,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         }
         return write_stdout(line)
     }
-    if first == "--info" || first == "--to-wkt1" || first == "--to-wkt2" || first == "--to-projjson" || first == "--to-proj" || first == "--to-geokeys" {
+    if first == "--to-wkt1" || first == "--to-wkt2" || first == "--to-projjson" || first == "--to-proj" || first == "--to-geokeys" {
         if args.len() != 2 {
             std.sys.Stdio.eprintln("error: $first requires a CRS specification")
             return 2
@@ -249,12 +257,22 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
                 "--to-projjson" => "${Crs.to_projjson(c)}\n"
                 "--to-proj" => "${Crs.to_proj4(c)}\n"
                 "--to-geokeys" => {
-                    let gk = terrio_crs.geokeys.to_geokeys(c)
+                    let gk = terrio_crs.geokeys.to_geokeys(c)?
                     let rt = terrio_crs.geokeys.from_geokeys(gk.directory.view_of(), gk.doubles.view_of(), gk.ascii)?
                     let s = "GeoKeyDirectory (${gk.directory.len()} shorts): "
                     for i in 0u64..gk.directory.len() {
                         if i > 0 { s.push(",") }
                         std.text.push_u64(mut s, gk.directory[i].to_u64())
+                    }
+                    if gk.doubles.len() > 0 {
+                        s.push("\nGeoDoubleParams (${gk.doubles.len()} doubles): ")
+                        for i in 0u64..gk.doubles.len() {
+                            if i > 0 { s.push(",") }
+                            std.text.push_f64_trimmed(mut s, gk.doubles[i], 15)
+                        }
+                    }
+                    if !gk.ascii.is_empty() {
+                        s.push("\nGeoAsciiParams: ${gk.ascii}")
                     }
                     s.push("\nRound-trip: ${rt.name}\n")
                     s
@@ -269,6 +287,46 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         }
         return write_stdout(out_str)
     }
+    if first == "--info" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("error: --info requires at least one CRS specification")
+            return 2
+        }
+        let info = try {
+            let needs_catalog = false
+            for k in 1u64..args.len() {
+                if !args[k].trim().starts_with("+") {
+                    needs_catalog = true
+                }
+            }
+            let out = ""
+            if needs_catalog {
+                let cat = terrio_crs.epsg.EpsgCatalog.load()?
+                for k in 1u64..args.len() {
+                    if k > 1 {
+                        out.push("\n")
+                    }
+                    let c = Crs.parse_with_catalog(cat, args[k])?
+                    out.push(format_crs_info(c))
+                }
+            } else {
+                for k in 1u64..args.len() {
+                    if k > 1 {
+                        out.push("\n")
+                    }
+                    let c = Crs.from_proj(args[k])?
+                    out.push(format_crs_info(c))
+                }
+            }
+            out
+        } catch {
+            terrio_crs.proj.CrsError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                return 1
+            }
+        }
+        return write_stdout(info)
+    }
     let always_xy = true
     let epoch_opt: Option<f64> = .None
     let grid_dir_opt: Option<str> = .None
@@ -279,16 +337,28 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         if a == "--authority-order" {
             always_xy = false
             i += 1
-        } else if a == "--epoch" && i + 1 < args.len() {
+        } else if a == "--epoch" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --epoch requires a year argument")
+                return 2
+            }
             let ep = parse_coord_arg(args[i + 1], "epoch") catch {
                 terrio_crs.proj.CrsError { message } => {
                     std.sys.Stdio.eprintln("error: $message")
                     return 2
                 }
             }
+            if !std.f64.is_finite(ep) {
+                std.sys.Stdio.eprintln("error: --epoch must be a finite year")
+                return 2
+            }
             epoch_opt = .Some(ep)
             i += 2
-        } else if a == "--grid-dir" && i + 1 < args.len() {
+        } else if a == "--grid-dir" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --grid-dir requires a directory path")
+                return 2
+            }
             grid_dir_opt = .Some(args[i + 1].clone())
             i += 2
         } else {
@@ -312,19 +382,11 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     }
     let src_spec = clean_args[0]
     let dst_spec = clean_args[2]
-    let tf = try {
-        let needs_cat = !src_spec.trim().starts_with("+") && !dst_spec.trim().starts_with("+")
-        if needs_cat {
-            let cat = terrio_crs.epsg.EpsgCatalog.load()?
-            let sc = Crs.parse_with_catalog(cat, src_spec)?
-            let dc = Crs.parse_with_catalog(cat, dst_spec)?
-            Transform.with_options(sc, dc, TransformOptions { always_xy })
-        } else {
-            let sc = Crs.parse(src_spec)?
-            let dc = Crs.parse(dst_spec)?
-            Transform.with_options(sc, dc, TransformOptions { always_xy })
-        }
-    } catch {
+    let tf = Transform.from_specs_with_options(
+        src_spec,
+        dst_spec,
+        TransformOptions { always_xy, allow_ballpark: true },
+    ) catch {
         terrio_crs.proj.CrsError { message } => {
             std.sys.Stdio.eprintln("error: $message")
             return 1
@@ -344,7 +406,13 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
                 return 1
             }
         }
-        let result = transform_lines(tf, stdin_text) catch {
+        let result = try {
+            if epoch_opt.is_some() {
+                transform_lines_with_epoch(tf, stdin_text, epoch_opt)?
+            } else {
+                transform_lines(tf, stdin_text)?
+            }
+        } catch {
             terrio_crs.proj.CrsError { message } => {
                 std.sys.Stdio.eprintln("error: $message")
                 return 1
@@ -353,6 +421,10 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         return write_stdout(result)
     }
     if clean_args.len() == 8 && clean_args[3] == "--bounds" {
+        if epoch_opt.is_some() {
+            std.sys.Stdio.eprintln("error: --epoch is not supported with --bounds")
+            return 2
+        }
         let line = try {
             let min_x = parse_coord_arg(clean_args[4], "min_x")?
             let min_y = parse_coord_arg(clean_args[5], "min_y")?

@@ -851,7 +851,15 @@ pub fn Projection.method_name(p: Projection) -> str {
         .Robin => "robin"
         .Eck4(_) => "eck4"
         .Natearth => "natearth"
-        .Moll(_) => "moll"
+        .Moll(m) => {
+            if std.f64.abs(m.cp - 3.00896) < 1e-6 {
+                "wag5"
+            } else if std.f64.abs(m.cp - terrio_crs.math.PI) > 1e-6 {
+                "wag4"
+            } else {
+                "moll"
+            }
+        }
         .ObTran(_) => "ob_tran"
         .Tmerczoned(_) => "tmerczoned"
         .Gnom(_) => "gnom"
@@ -943,5 +951,147 @@ pub fn Projection.inv(p: Projection, x: f64, y: f64) -> Option<Point2> {
         .Wink2(w) => Wink2.inv(w, x, y)
         .Gall => gall_inv(x, y)
         .Gstmerc(g) => Gstmerc.inv(g, x, y)
+    }
+}
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+/// Compare two projections by their stored parameters.
+pub fn Projection.eq_approx(a: Projection, b: Projection) -> bool {
+    match (a, b) {
+        (.LongLat, .LongLat) => true
+        (.Merc(x), .Merc(y)) => approx_eq(x.e, y.e, 1e-12) && approx_eq(x.k0, y.k0, 1e-11)
+        (.Tmerc(x), .Tmerc(y)) =>
+            approx_eq(x.qn, y.qn, 1e-11)
+                && approx_eq(x.zb, y.zb, 1e-11)
+                && approx_eq(x.cgb[0], y.cgb[0], 1e-12)
+        (.Lcc(x), .Lcc(y)) =>
+            x.ellips == y.ellips
+                && approx_eq(x.e, y.e, 1e-12)
+                && approx_eq(x.n, y.n, 1e-11)
+                && approx_eq(x.c, y.c, 1e-9)
+                && approx_eq(x.rho0, y.rho0, 1e-9)
+                && approx_eq(x.k0, y.k0, 1e-11)
+        (.Aea(x), .Aea(y)) =>
+            x.ellips == y.ellips
+                && approx_eq(x.e, y.e, 1e-12)
+                && approx_eq(x.n, y.n, 1e-11)
+                && approx_eq(x.c, y.c, 1e-9)
+                && approx_eq(x.rho0, y.rho0, 1e-9)
+        (.Stere(x), .Stere(y)) =>
+            x.mode == y.mode
+                && approx_eq(x.e, y.e, 1e-12)
+                && approx_eq(x.phi0, y.phi0, 1e-11)
+                && approx_eq(x.akm1, y.akm1, 1e-11)
+                && approx_eq(x.sin_x1, y.sin_x1, 1e-11)
+                && approx_eq(x.cos_x1, y.cos_x1, 1e-11)
+        (.Eqdc(x), .Eqdc(y)) =>
+            x.ellips == y.ellips
+                && approx_eq(x.n, y.n, 1e-11)
+                && approx_eq(x.c, y.c, 1e-9)
+                && approx_eq(x.rho0, y.rho0, 1e-9)
+                && approx_eq(x.en.radius, y.en.radius, 1e-12)
+        (.Laea(x), .Laea(y)) =>
+            x.mode == y.mode && approx_eq(x.es, y.es, 1e-14) && approx_eq(x.phi0, y.phi0, 1e-11)
+        (.Sterea(x), .Sterea(y)) =>
+            approx_eq(x.phic0, y.phic0, 1e-11)
+                && approx_eq(x.r2, y.r2, 1e-11)
+                && approx_eq(x.k0, y.k0, 1e-11)
+                && approx_eq(x.gauss.c, y.gauss.c, 1e-11)
+                && approx_eq(x.gauss.k, y.gauss.k, 1e-11)
+                && approx_eq(x.gauss.e, y.gauss.e, 1e-12)
+        (.Somerc(x), .Somerc(y)) =>
+            approx_eq(x.e, y.e, 1e-12)
+                && approx_eq(x.c, y.c, 1e-11)
+                && approx_eq(x.k, y.k, 1e-11)
+                && approx_eq(x.kr, y.kr, 1e-11)
+                && approx_eq(x.sinp0, y.sinp0, 1e-11)
+                && approx_eq(x.cosp0, y.cosp0, 1e-11)
+        (.Cass(x), .Cass(y)) =>
+            x.hyperbolic == y.hyperbolic
+                && approx_eq(x.es, y.es, 1e-14)
+                && approx_eq(x.phi0, y.phi0, 1e-11)
+                && approx_eq(x.m0, y.m0, 1e-11)
+        (.Poly(x), .Poly(y)) =>
+            approx_eq(x.es, y.es, 1e-14)
+                && approx_eq(x.phi0, y.phi0, 1e-11)
+                && approx_eq(x.ml0, y.ml0, 1e-11)
+        (.Eqc(x), .Eqc(y)) =>
+            x.ellips == y.ellips
+                && approx_eq(x.rc, y.rc, 1e-11)
+                && approx_eq(x.phi0, y.phi0, 1e-11)
+                && approx_eq(x.m0, y.m0, 1e-11)
+        (.Sinu(x), .Sinu(y)) => approx_eq(x.es, y.es, 1e-14)
+        (.Bonne(x), .Bonne(y)) =>
+            x.ellips == y.ellips
+                && approx_eq(x.es, y.es, 1e-14)
+                && approx_eq(x.phi1, y.phi1, 1e-11)
+                && approx_eq(x.am1, y.am1, 1e-9)
+        (.Mill(x), .Mill(y)) => approx_eq(x.r, y.r, 1e-12)
+        (.Cea(x), .Cea(y)) => approx_eq(x.k0, y.k0, 1e-11) && approx_eq(x.e, y.e, 1e-12)
+        (.EqEarth(x), .EqEarth(y)) => approx_eq(x.es, y.es, 1e-14)
+        (.Omerc(x), .Omerc(y)) =>
+            x.no_rot == y.no_rot
+                && approx_eq(x.e, y.e, 1e-12)
+                && approx_eq(x.a, y.a, 1e-11)
+                && approx_eq(x.b, y.b, 1e-11)
+                && approx_eq(x.e_, y.e_, 1e-9)
+                && approx_eq(x.singam, y.singam, 1e-11)
+                && approx_eq(x.cosgam, y.cosgam, 1e-11)
+                && approx_eq(x.sinrot, y.sinrot, 1e-11)
+                && approx_eq(x.cosrot, y.cosrot, 1e-11)
+                && approx_eq(x.u_0, y.u_0, 1e-9)
+        (.Krovak(x), .Krovak(y)) =>
+            x.modified == y.modified
+                && approx_eq(x.czech, y.czech, 1e-12)
+                && approx_eq(x.alpha, y.alpha, 1e-11)
+                && approx_eq(x.k, y.k, 1e-11)
+                && approx_eq(x.rho0, y.rho0, 1e-9)
+                && approx_eq(x.scale, y.scale, 1e-11)
+        (.Aeqd(x), .Aeqd(y)) =>
+            x.mode == y.mode
+                && x.guam == y.guam
+                && approx_eq(x.phi0, y.phi0, 1e-11)
+                && terrio_crs.math.Ell.eq_approx(x.ell, y.ell)
+        (.Ortho(x), .Ortho(y)) =>
+            terrio_crs.math.Ell.eq_approx(x.ell, y.ell)
+                && approx_eq(x.sinph0, y.sinph0, 1e-11)
+                && approx_eq(x.cosph0, y.cosph0, 1e-11)
+                && approx_eq(x.sin_alpha, y.sin_alpha, 1e-11)
+                && approx_eq(x.cos_alpha, y.cos_alpha, 1e-11)
+                && approx_eq(x.k0, y.k0, 1e-11)
+        (.Geos(x), .Geos(y)) =>
+            x.sweep_x == y.sweep_x && approx_eq(x.h, y.h, 1e-11) && approx_eq(x.es, y.es, 1e-14)
+        (.Robin, .Robin) => true
+        (.Eck4(x), .Eck4(y)) => x.over == y.over
+        (.Natearth, .Natearth) => true
+        (.Moll(x), .Moll(y)) =>
+            approx_eq(x.cx, y.cx, 1e-11) && approx_eq(x.cy, y.cy, 1e-11) && approx_eq(x.cp, y.cp, 1e-11)
+        (.ObTran(x), .ObTran(y)) =>
+            approx_eq(x.rot.sphip, y.rot.sphip, 1e-11)
+                && approx_eq(x.rot.cphip, y.rot.cphip, 1e-11)
+                && approx_eq(x.rot.lamp, y.rot.lamp, 1e-11)
+                && Projection.eq_approx(x.link.get(), y.link.get())
+        (.Tmerczoned(x), .Tmerczoned(y)) =>
+            approx_eq(x.tmerc.qn, y.tmerc.qn, 1e-11)
+                && approx_eq(x.tmerc.zb, y.tmerc.zb, 1e-11)
+                && approx_eq(x.tmerc.cgb[0], y.tmerc.cgb[0], 1e-12)
+                && approx_eq(x.width, y.width, 1e-11)
+                && approx_eq(x.offset, y.offset, 1e-12)
+        (.Gnom(x), .Gnom(y)) => x.mode == y.mode && approx_eq(x.phi0, y.phi0, 1e-11)
+        (.Vandg(x), .Vandg(y)) => x.over == y.over && approx_eq(x.r, y.r, 1e-12)
+        (.Wintri(x), .Wintri(y)) => approx_eq(x.cosphi1, y.cosphi1, 1e-11)
+        (.Wink1(x), .Wink1(y)) => approx_eq(x.cosphi1, y.cosphi1, 1e-11)
+        (.Wink2(x), .Wink2(y)) => approx_eq(x.cosphi1, y.cosphi1, 1e-11)
+        (.Gall, .Gall) => true
+        (.Gstmerc(x), .Gstmerc(y)) =>
+            approx_eq(x.e, y.e, 1e-12)
+                && approx_eq(x.c, y.c, 1e-11)
+                && approx_eq(x.n1, y.n1, 1e-11)
+                && approx_eq(x.n2, y.n2, 1e-11)
+                && approx_eq(x.ys, y.ys, 1e-11)
+        _ => false
     }
 }

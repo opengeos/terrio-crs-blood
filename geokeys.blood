@@ -27,6 +27,55 @@ priv fn geokey_linear_unit(code: u16) -> Option<f64> {
     }
 }
 
+priv fn geokey_angular_unit_deg(code: u16) -> Option<f64> {
+    match code {
+        9101 => .Some(terrio_crs.math.RAD_TO_DEG)
+        9102 => .Some(1.0)
+        9105 => .Some(0.9)
+        9104 => .Some(1.0 / 3600.0)
+        9103 => .Some(1.0 / 60.0)
+        _ => .None
+    }
+}
+
+priv fn geokey_ellipsoid_name(code: u16) -> Option<str> {
+    match code {
+        7001 => .Some("airy")
+        7004 => .Some("bessel")
+        7008 => .Some("clrk66")
+        7011 => .Some("clrk80ign")
+        7012 => .Some("clrk80")
+        7015 => .Some("evrst30")
+        7016 => .Some("evrstSS")
+        7019 => .Some("GRS80")
+        7022 => .Some("intl")
+        7024 => .Some("krass")
+        7030 => .Some("WGS84")
+        7035 => .Some("sphere")
+        7036 => .Some("GRS67")
+        7043 => .Some("WGS72")
+        _ => .None
+    }
+}
+
+priv fn linear_unit_to_geokey(to_meter: f64) -> Option<u16> {
+    if std.f64.abs(to_meter - 1.0) < 1e-12 {
+        .Some(9001)
+    } else if std.f64.abs(to_meter - 0.3048) < 1e-9 {
+        .Some(9002)
+    } else if std.f64.abs(to_meter - 1200.0 / 3937.0) < 1e-9 {
+        .Some(9003)
+    } else if std.f64.abs(to_meter - 1.8288) < 1e-9 {
+        .Some(9014)
+    } else if std.f64.abs(to_meter - 1852.0) < 1e-9 {
+        .Some(9030)
+    } else if std.f64.abs(to_meter - 1000.0) < 1e-9 {
+        .Some(9036)
+    } else {
+        .None
+    }
+}
+
 priv fn geokey_ct_method(ct: u16) -> Option<str> {
     match ct {
         1 => .Some("tmerc")
@@ -41,34 +90,180 @@ priv fn geokey_ct_method(ct: u16) -> Option<str> {
         16 => .Some("sterea")
         17 => .Some("eqc")
         18 => .Some("cass")
+        20 => .Some("mill")
         21 => .Some("ortho")
         22 => .Some("poly")
+        23 => .Some("robin")
         24 => .Some("sinu")
         28 => .Some("cea")
         _ => .None
     }
 }
 
-priv fn method_to_ct(method: str) -> u16 {
+priv fn method_to_ct(method: str, lat_0: f64) -> Option<u16> {
     match method {
-        "tmerc" => 1
-        "omerc" => 3
-        "merc" => 7
-        "lcc" => 8
-        "laea" => 10
-        "aea" => 11
-        "aeqd" => 12
-        "eqdc" => 13
-        "stere" => 15
-        "sterea" => 16
-        "eqc" => 17
-        "cass" => 18
-        "ortho" => 21
-        "poly" => 22
-        "sinu" => 24
-        "cea" => 28
-        _ => 32767
+        "tmerc" => .Some(1)
+        "omerc" => .Some(3)
+        "merc" => .Some(7)
+        "lcc" => .Some(8)
+        "laea" => .Some(10)
+        "aea" => .Some(11)
+        "aeqd" => .Some(12)
+        "eqdc" => .Some(13)
+        "stere" => if std.f64.abs(std.f64.abs(lat_0) - 90.0) < 1e-9 { .Some(15) } else { .Some(14) }
+        "sterea" => .Some(16)
+        "eqc" => .Some(17)
+        "cass" => .Some(18)
+        "mill" => .Some(20)
+        "ortho" => .Some(21)
+        "poly" => .Some(22)
+        "robin" => .Some(23)
+        "sinu" => .Some(24)
+        "cea" => .Some(28)
+        _ => .None
     }
+}
+
+priv fn apply_geokey_towgs84(
+    move base: terrio_crs.Crs,
+    towgs: Vec<f64>,
+) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError } {
+    if towgs.len() == 0 {
+        return base
+    }
+    if towgs.len() != 3 && towgs.len() != 7 {
+        fail terrio_crs.proj.CrsError {
+            message: "GeoKeys: GeogTOWGS84GeoKey (2062) requires 3 or 7 doubles, got ${towgs.len()}"
+        }
+    }
+    let rx = if towgs.len() == 7 { towgs[3] } else { 0.0 }
+    let ry = if towgs.len() == 7 { towgs[4] } else { 0.0 }
+    let rz = if towgs.len() == 7 { towgs[5] } else { 0.0 }
+    let ds = if towgs.len() == 7 { towgs[6] } else { 0.0 }
+    let h = terrio_crs.datum.Helmert.from_towgs84(towgs[0], towgs[1], towgs[2], rx, ry, rz, ds)
+    let op = terrio_crs.datum.DatumOp.from_towgs84(base.ell, h)
+    let tw_arr: [f64; 7] = [towgs[0], towgs[1], towgs[2], rx, ry, rz, ds]
+    let new_params = terrio_crs.ProjParams { towgs84: .Some(tw_arr), ..base.params }
+    terrio_crs.Crs {
+        epsg: .None
+        proj_spec: ""
+        datum_code: 0
+        ops: [op]
+        grid_ops: []
+        params: new_params
+        ..base
+    }
+}
+
+priv fn attach_vertical_geokey(
+    move base: terrio_crs.Crs,
+    vcs: Option<u16>,
+) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError } {
+    if vcs is .Some(vc) && vc != 32767 && vc != 0 {
+        let cat = terrio_crs.epsg.EpsgCatalog.load()?
+        let .Some(v) = terrio_crs.epsg.EpsgCatalog.lookup_vertical(cat, vc.to_u32()) else {
+            fail terrio_crs.proj.CrsError { message: "GeoKeys: unknown VerticalCSTypeGeoKey $vc" }
+        }
+        return terrio_crs.Crs {
+            vertical: .Some(terrio_crs.VerticalSpec {
+                code: v.code
+                name: v.name
+                datum: v.datum
+                to_meter: v.to_meter
+                down: v.down
+            })
+            ..base
+        }
+    }
+    base
+}
+
+priv fn push_geokey_ellipsoid(
+    shorts: Map<u16, u16>,
+    nums: Map<u16, f64>,
+    mut spec: str,
+) -> bool fails { terrio_crs.proj.CrsError } {
+    if nums.get_view(2057) is .Some(a) {
+        if !std.f64.is_finite(a) || a <= 0.0 {
+            fail terrio_crs.proj.CrsError { message: "GeoKeys: GeogSemiMajorAxisGeoKey (2057) must be finite and positive" }
+        }
+        push_f64_param(mut spec, "a", a)
+        if nums.get_view(2059) is .Some(rf) {
+            if !std.f64.is_finite(rf) || rf < 0.0 {
+                fail terrio_crs.proj.CrsError { message: "GeoKeys: GeogInvFlatteningGeoKey (2059) must be finite and non-negative" }
+            }
+            if rf == 0.0 {
+                push_f64_param(mut spec, "b", a)
+            } else {
+                push_f64_param(mut spec, "rf", rf)
+            }
+        } else if nums.get_view(2058) is .Some(b) {
+            if !std.f64.is_finite(b) || b <= 0.0 {
+                fail terrio_crs.proj.CrsError { message: "GeoKeys: GeogSemiMinorAxisGeoKey (2058) must be finite and positive" }
+            }
+            push_f64_param(mut spec, "b", b)
+        } else {
+            fail terrio_crs.proj.CrsError {
+                message: "GeoKeys: GeogSemiMajorAxisGeoKey (2057) requires GeogInvFlatteningGeoKey (2059) or GeogSemiMinorAxisGeoKey (2058)"
+            }
+        }
+        return true
+    }
+    if shorts.get_view(2056) is .Some(ecode) && ecode != 32767 && ecode != 0 {
+        let .Some(ename) = geokey_ellipsoid_name(ecode) else {
+            fail terrio_crs.proj.CrsError { message: "GeoKeys: unsupported GeogEllipsoidGeoKey $ecode" }
+        }
+        spec.push(" +ellps=$ename")
+        return true
+    }
+    false
+}
+
+priv fn resolve_geokey_linear_unit(
+    shorts: Map<u16, u16>,
+    nums: Map<u16, f64>,
+) -> f64 fails { terrio_crs.proj.CrsError } {
+    if nums.get_view(3077) is .Some(tm) {
+        if !std.f64.is_finite(tm) || tm <= 0.0 {
+            fail terrio_crs.proj.CrsError { message: "GeoKeys: ProjLinearUnitSizeGeoKey (3077) must be finite and positive" }
+        }
+        return tm
+    }
+    if shorts.get_view(3076) is .Some(ucode) && ucode != 0 {
+        if ucode == 32767 {
+            fail terrio_crs.proj.CrsError { message: "GeoKeys: user-defined ProjLinearUnitsGeoKey (3076=32767) requires ProjLinearUnitSizeGeoKey (3077)" }
+        }
+        let .Some(tm) = geokey_linear_unit(ucode) else {
+            fail terrio_crs.proj.CrsError { message: "GeoKeys: unsupported ProjLinearUnitsGeoKey $ucode" }
+        }
+        return tm
+    }
+    1.0
+}
+
+priv fn resolve_geokey_angular_unit_deg(
+    shorts: Map<u16, u16>,
+    nums: Map<u16, f64>,
+) -> f64 fails { terrio_crs.proj.CrsError } {
+    if nums.get_view(2055) is .Some(rad_per_unit) {
+        if !std.f64.is_finite(rad_per_unit) || rad_per_unit <= 0.0 {
+            fail terrio_crs.proj.CrsError { message: "GeoKeys: GeogAngularUnitSizeGeoKey (2055) must be finite and positive" }
+        }
+        if std.f64.abs(rad_per_unit - terrio_crs.math.DEG_TO_RAD) < 1e-12 {
+            return 1.0
+        }
+        return rad_per_unit * terrio_crs.math.RAD_TO_DEG
+    }
+    if shorts.get_view(2054) is .Some(acode) && acode != 0 {
+        if acode == 32767 {
+            fail terrio_crs.proj.CrsError { message: "GeoKeys: user-defined GeogAngularUnitsGeoKey (2054=32767) requires GeogAngularUnitSizeGeoKey (2055)" }
+        }
+        let .Some(deg) = geokey_angular_unit_deg(acode) else {
+            fail terrio_crs.proj.CrsError { message: "GeoKeys: unsupported GeogAngularUnitsGeoKey $acode" }
+        }
+        return deg
+    }
+    1.0
 }
 
 /// Decode GeoTIFF GeoKey tags (`GeoKeyDirectoryTag`, `GeoDoubleParamsTag`, `GeoAsciiParamsTag`) into a `Crs`.
@@ -95,15 +290,25 @@ pub fn from_geokeys(directory: [u16], doubles: [f64], ascii: str) -> terrio_crs.
             shorts.insert(key_id, val_off)
         } else if tiff_loc == 34736 {
             let off = val_off.to_u64()
-            if key_id == 2062 {
-                // GeogTOWGS84GeoKey (3 or 7 doubles)
-                for j in 0u64..count {
-                    if off + j < doubles.len() {
-                        towgs.push(doubles[off + j])
-                    }
+            if off + count > doubles.len() {
+                fail terrio_crs.proj.CrsError {
+                    message: "GeoKeys: GeoDoubleParamsTag truncated for key $key_id (offset $off, count $count, len ${doubles.len()})"
                 }
-            } else if off < doubles.len() {
-                nums.insert(key_id, doubles[off])
+            }
+            if key_id == 2062 {
+                for j in 0u64..count {
+                    let dv = doubles[off + j]
+                    if !std.f64.is_finite(dv) {
+                        fail terrio_crs.proj.CrsError { message: "GeoKeys: non-finite value in GeogTOWGS84GeoKey (2062)" }
+                    }
+                    towgs.push(dv)
+                }
+            } else if count > 0 {
+                let dv = doubles[off]
+                if !std.f64.is_finite(dv) {
+                    fail terrio_crs.proj.CrsError { message: "GeoKeys: non-finite double value for key $key_id" }
+                }
+                nums.insert(key_id, dv)
             }
         } else if tiff_loc == 34737 && (key_id == 1026 || key_id == 3073 || key_id == 2049) {
             let off = val_off.to_u64()
@@ -126,70 +331,73 @@ pub fn from_geokeys(directory: [u16], doubles: [f64], ascii: str) -> terrio_crs.
     let model_type = shorts.get_view(1024)
     let pcs = shorts.get_view(3072)
     let gcs = shorts.get_view(2048)
-    let vcs = shorts.get_view(4096)
+    let vcs_opt: Option<u16> = if shorts.get_view(4096) is .Some(vc) { .Some(vc) } else { .None }
 
-    // Standard EPSG projected or geographic code (not 32767 = user-defined)
-    if pcs is .Some(pc) && pc != 32767 && pc != 0 && towgs.len() == 0 {
+    if pcs is .Some(pc) && pc != 32767 && pc != 0 {
         let base = terrio_crs.Crs.from_epsg(pc.to_u32())?
-        if vcs is .Some(vc) && vc != 32767 && vc != 0 {
-            if (try terrio_crs.epsg.EpsgCatalog.load()) is .Ok(cat) {
-                if terrio_crs.epsg.EpsgCatalog.lookup_vertical(cat, vc.to_u32()) is .Some(v) {
-                    return terrio_crs.Crs {
-                        vertical: .Some(terrio_crs.VerticalSpec {
-                            code: v.code
-                            name: v.name
-                            datum: v.datum
-                            to_meter: v.to_meter
-                            down: v.down
-                        })
-                        ..base
-                    }
-                }
-            }
-        }
-        return base
+        let with_v = attach_vertical_geokey(move base, vcs_opt)?
+        return apply_geokey_towgs84(move with_v, towgs)?
     }
-    if model_type is .Some(2) && gcs is .Some(gc) && gc != 32767 && gc != 0 && towgs.len() == 0 {
-        return terrio_crs.Crs.from_epsg(gc.to_u32())?
+    if model_type is .Some(2) && gcs is .Some(gc) && gc != 32767 && gc != 0 {
+        let base = terrio_crs.Crs.from_epsg(gc.to_u32())?
+        let with_v = attach_vertical_geokey(move base, vcs_opt)?
+        return apply_geokey_towgs84(move with_v, towgs)?
     }
     if model_type is .Some(3) {
+        let linear_unit = resolve_geokey_linear_unit(shorts, nums)?
+        let ang_deg = resolve_geokey_angular_unit_deg(shorts, nums)?
         let spec = "+proj=geocent"
-        if nums.get_view(2057) is .Some(a) {
-            push_f64_param(mut spec, "a", a)
+        if !push_geokey_ellipsoid(shorts, nums, mut spec)? {
+            fail terrio_crs.proj.CrsError { message: "GeoKeys: geocentric CRS missing ellipsoid keys (2056 or 2057)" }
         }
-        if nums.get_view(2059) is .Some(rf) {
-            push_f64_param(mut spec, "rf", rf)
-        } else if nums.get_view(2058) is .Some(b) {
-            push_f64_param(mut spec, "b", b)
+        if nums.get_view(2061) is .Some(v) {
+            push_f64_param(mut spec, "pm", v * ang_deg)
         }
-        return terrio_crs.Crs.from_proj(spec)?
+        if std.f64.abs(linear_unit - 1.0) > 1e-12 {
+            push_f64_param(mut spec, "to_meter", linear_unit)
+        }
+        let base = terrio_crs.Crs.from_proj(spec)?
+        let with_v = attach_vertical_geokey(move base, vcs_opt)?
+        return apply_geokey_towgs84(move with_v, towgs)?
     }
 
     // User-defined projected or geographic CRS from parameters
+    let linear_unit = resolve_geokey_linear_unit(shorts, nums)?
+    let ang_deg = resolve_geokey_angular_unit_deg(shorts, nums)?
+    let ct_val: u16 = 0
+    let proj_method = ""
     let spec = if model_type is .Some(2) {
-        "+proj=longlat"
+        let s = "+proj=longlat"
+        if std.f64.abs(ang_deg - 1.0) > 1e-12 {
+            push_f64_param(mut s, "to_deg", ang_deg)
+        }
+        s
     } else {
         let .Some(ct_code) = shorts.get_view(3075) else {
-            if gcs is .Some(gc) && gc != 32767 && gc != 0 {
-                return terrio_crs.Crs.from_epsg(gc.to_u32())?
+            if model_type.is_none() && pcs.is_none() {
+                if gcs is .Some(gc) && gc != 32767 && gc != 0 {
+                    let base = terrio_crs.Crs.from_epsg(gc.to_u32())?
+                    let with_v = attach_vertical_geokey(move base, vcs_opt)?
+                    return apply_geokey_towgs84(move with_v, towgs)?
+                }
             }
             fail terrio_crs.proj.CrsError { message: "GeoKeys missing ProjectedCSTypeGeoKey (3072) and ProjCoordTransGeoKey (3075)" }
         }
         let .Some(m) = geokey_ct_method(ct_code) else {
             fail terrio_crs.proj.CrsError { message: "GeoKeys: unsupported ProjCoordTransGeoKey $ct_code" }
         }
+        ct_val = ct_code
+        proj_method = m.clone()
         "+proj=$m"
     }
 
-    if nums.get_view(2057) is .Some(a) {
-        push_f64_param(mut spec, "a", a)
-        if nums.get_view(2059) is .Some(rf) {
-            push_f64_param(mut spec, "rf", rf)
-        } else if nums.get_view(2058) is .Some(b) {
-            push_f64_param(mut spec, "b", b)
-        }
-    } else if gcs is .Some(gc) && gc != 32767 && gc != 0 {
-        if (try terrio_crs.Crs.from_epsg(gc.to_u32())) is .Ok(geog_crs) {
+    let ref_gcs: Option<terrio_crs.Crs> = if gcs is .Some(gc) && gc != 32767 && gc != 0 {
+        .Some(terrio_crs.Crs.from_epsg(gc.to_u32())?)
+    } else {
+        .None
+    }
+    if !push_geokey_ellipsoid(shorts, nums, mut spec)? {
+        if ref_gcs is .Some(geog_crs) {
             push_f64_param(mut spec, "a", geog_crs.ell.a)
             if geog_crs.ell.es != 0.0 {
                 let rf = 1.0 / (1.0 - std.f64.sqrt(geog_crs.ell.one_es))
@@ -197,37 +405,86 @@ pub fn from_geokeys(directory: [u16], doubles: [f64], ascii: str) -> terrio_crs.
             } else {
                 push_f64_param(mut spec, "b", geog_crs.ell.a)
             }
+        } else {
+            fail terrio_crs.proj.CrsError {
+                message: "GeoKeys: user-defined CRS requires GeographicTypeGeoKey (2048) or ellipsoid keys (2056/2057)"
+            }
         }
     }
 
+    let has_lat_0 = false
+    let polar_ts: Option<f64> = .None
     if nums.get_view(3078) is .Some(v) {
-        push_f64_param(mut spec, "lat_1", v)
-        if spec.contains("+proj=merc") || spec.contains("+proj=stere") || spec.contains("+proj=eqc") || spec.contains("+proj=cea") {
-            push_f64_param(mut spec, "lat_ts", v)
+        let deg = v * ang_deg
+        push_f64_param(mut spec, "lat_1", deg)
+        if proj_method == "merc" || proj_method == "stere" || proj_method == "eqc" || proj_method == "cea" {
+            push_f64_param(mut spec, "lat_ts", deg)
+            if ct_val == 15 {
+                polar_ts = .Some(deg)
+            }
         }
     }
-    if nums.get_view(3079) is .Some(v) { push_f64_param(mut spec, "lat_2", v) }
-    if nums.get_view(3080) is .Some(v) { push_f64_param(mut spec, "lon_0", v) }
-    if nums.get_view(3081) is .Some(v) { push_f64_param(mut spec, "lat_0", v) }
-    if nums.get_view(3082) is .Some(v) { push_f64_param(mut spec, "x_0", v) }
-    if nums.get_view(3083) is .Some(v) { push_f64_param(mut spec, "y_0", v) }
-    if nums.get_view(3084) is .Some(v) { push_f64_param(mut spec, "lon_0", v) }
-    if nums.get_view(3085) is .Some(v) { push_f64_param(mut spec, "lat_0", v) }
-    if nums.get_view(3086) is .Some(v) { push_f64_param(mut spec, "x_0", v) }
-    if nums.get_view(3087) is .Some(v) { push_f64_param(mut spec, "y_0", v) }
-    if nums.get_view(3088) is .Some(v) { push_f64_param(mut spec, "lonc", v) }
-    if nums.get_view(3089) is .Some(v) { push_f64_param(mut spec, "lat_0", v) }
+    if nums.get_view(3079) is .Some(v) { push_f64_param(mut spec, "lat_2", v * ang_deg) }
+    if nums.get_view(3080) is .Some(v) { push_f64_param(mut spec, "lon_0", v * ang_deg) }
+    if nums.get_view(3081) is .Some(v) {
+        let deg = v * ang_deg
+        if ct_val == 15 && std.f64.abs(std.f64.abs(deg) - 90.0) > 1e-6 {
+            // GDAL/libgeotiff CT 15 stores latitude of true scale in ProjNatOriginLatGeoKey (3081)
+            push_f64_param(mut spec, "lat_ts", deg)
+            polar_ts = .Some(deg)
+        } else {
+            push_f64_param(mut spec, "lat_0", deg)
+            has_lat_0 = true
+        }
+    }
+    // GeoTIFF false easting/northing keys (3082/3083/3086/3087/3090/3091) are in ProjLinearUnitsGeoKey units.
+    if nums.get_view(3082) is .Some(v) { push_f64_param(mut spec, "x_0", v * linear_unit) }
+    if nums.get_view(3083) is .Some(v) { push_f64_param(mut spec, "y_0", v * linear_unit) }
+    if nums.get_view(3084) is .Some(v) { push_f64_param(mut spec, "lon_0", v * ang_deg) }
+    if nums.get_view(3085) is .Some(v) {
+        push_f64_param(mut spec, "lat_0", v * ang_deg)
+        has_lat_0 = true
+    }
+    if nums.get_view(3086) is .Some(v) { push_f64_param(mut spec, "x_0", v * linear_unit) }
+    if nums.get_view(3087) is .Some(v) { push_f64_param(mut spec, "y_0", v * linear_unit) }
+    if nums.get_view(3088) is .Some(v) {
+        if proj_method == "omerc" {
+            push_f64_param(mut spec, "lonc", v * ang_deg)
+        } else {
+            push_f64_param(mut spec, "lon_0", v * ang_deg)
+        }
+    }
+    if nums.get_view(3089) is .Some(v) {
+        push_f64_param(mut spec, "lat_0", v * ang_deg)
+        has_lat_0 = true
+    }
+    if nums.get_view(3090) is .Some(v) { push_f64_param(mut spec, "x_0", v * linear_unit) }
+    if nums.get_view(3091) is .Some(v) { push_f64_param(mut spec, "y_0", v * linear_unit) }
     if nums.get_view(3092) is .Some(v) { push_f64_param(mut spec, "k_0", v) }
     if nums.get_view(3093) is .Some(v) { push_f64_param(mut spec, "k_0", v) }
-    if nums.get_view(3094) is .Some(v) { push_f64_param(mut spec, "alpha", v) }
-    if nums.get_view(2061) is .Some(v) { push_f64_param(mut spec, "pm", v) }
-
-    if shorts.get_view(3076) is .Some(ucode) {
-        if geokey_linear_unit(ucode) is .Some(tm) {
-            push_f64_param(mut spec, "to_meter", tm)
+    if nums.get_view(3094) is .Some(v) { push_f64_param(mut spec, "alpha", v * ang_deg) }
+    if nums.get_view(3095) is .Some(v) { push_f64_param(mut spec, "lon_0", v * ang_deg) }
+    if ct_val == 15 && !has_lat_0 {
+        if polar_ts is .Some(ts) {
+            let pole = if ts < 0.0 { -90.0 } else { 90.0 }
+            push_f64_param(mut spec, "lat_0", pole)
         }
     }
-    if towgs.len() == 3 || towgs.len() == 7 {
+    if nums.get_view(2061) is .Some(v) {
+        push_f64_param(mut spec, "pm", v * ang_deg)
+    } else if ref_gcs is .Some(geog_crs) && std.f64.abs(geog_crs.pm_rad) > 1e-12 {
+        push_f64_param(mut spec, "pm", terrio_crs.math.rad_to_deg(geog_crs.pm_rad))
+    }
+
+    if std.f64.abs(linear_unit - 1.0) > 1e-12 {
+        push_f64_param(mut spec, "to_meter", linear_unit)
+    }
+    if towgs.len() > 0 {
+        if towgs.len() != 3 && towgs.len() != 7 {
+            fail terrio_crs.proj.CrsError {
+                message: "GeoKeys: GeogTOWGS84GeoKey (2062) requires 3 or 7 doubles, got ${towgs.len()}"
+            }
+        }
         spec.push(" +towgs84=")
         for i in 0u64..towgs.len() {
             if i > 0 { spec.push(",") }
@@ -235,10 +492,26 @@ pub fn from_geokeys(directory: [u16], doubles: [f64], ascii: str) -> terrio_crs.
         }
     }
     let base = terrio_crs.Crs.from_proj(spec)?
-    if !citation.is_empty() {
-        terrio_crs.Crs { name: citation, ..base }
+    let with_datum = if towgs.len() == 0 {
+        if ref_gcs is .Some(geog_crs) {
+            terrio_crs.Crs {
+                datum_code: geog_crs.datum_code
+                geog_code: geog_crs.geog_code
+                ops: geog_crs.ops
+                grid_ops: geog_crs.grid_ops
+                ..base
+            }
+        } else {
+            base
+        }
     } else {
         base
+    }
+    let with_v = attach_vertical_geokey(move with_datum, vcs_opt)?
+    if !citation.is_empty() {
+        terrio_crs.Crs { name: citation, ..with_v }
+    } else {
+        with_v
     }
 }
 
@@ -258,8 +531,42 @@ priv fn push_double_key(mut dir: Vec<u16>, mut doubles: Vec<f64>, id: u16, val: 
     dir.push(idx)
 }
 
+priv fn push_towgs84_key(mut dir: Vec<u16>, mut doubles: Vec<f64>, tw: [f64; 7]) {
+    let idx = doubles.len().to_u16()
+    for i in 0u64..7 {
+        doubles.push(tw[i])
+    }
+    dir.push(2062)
+    dir.push(34736)
+    dir.push(7)
+    dir.push(idx)
+}
+
+priv fn sort_geokey_dir(mut dir: Vec<u16>) {
+    if dir.len() < 12 {
+        return
+    }
+    let n = (dir.len() - 4) / 4
+    for i in 1u64..n {
+        let j = i
+        while j > 0 {
+            let a = 4 + (j - 1) * 4
+            let b = 4 + j * 4
+            if dir[a] <= dir[b] {
+                break
+            }
+            for k in 0u64..4 {
+                let tmp = dir[a + k]
+                dir[a + k] = dir[b + k]
+                dir[b + k] = tmp
+            }
+            j -= 1
+        }
+    }
+}
+
 /// Encode a `Crs` into GeoTIFF GeoKey tags (34735/34736/34737).
-pub fn to_geokeys(c: terrio_crs.Crs) -> GeoKeys {
+pub fn to_geokeys(c: terrio_crs.Crs) -> GeoKeys fails { terrio_crs.proj.CrsError } {
     let dir: Vec<u16> = [1, 1, 0, 0]
     let doubles: Vec<f64> = []
     let ascii = ""
@@ -272,6 +579,9 @@ pub fn to_geokeys(c: terrio_crs.Crs) -> GeoKeys {
     }
     push_short_key(mut dir, 1024, model)
     if !c.name.is_empty() {
+        if c.name.len() > 65534 {
+            fail terrio_crs.proj.CrsError { message: "GeoKeys: CRS name exceeds 65534-byte GeoAsciiParamsTag limit" }
+        }
         let len_with_bar = (c.name.len() + 1).to_u16()
         dir.push(1026)
         dir.push(34737)
@@ -280,32 +590,155 @@ pub fn to_geokeys(c: terrio_crs.Crs) -> GeoKeys {
         ascii = "${c.name}|"
     }
     if c.is_geographic {
-        let code: u16 = if c.epsg is .Some(e) && e < 32767 { e.to_u16() } else { 32767 }
+        let code: u16 = if c.vertical.is_some() {
+            if c.geog_code > 0 && c.geog_code < 32767 { c.geog_code.to_u16() } else { 32767 }
+        } else if c.epsg is .Some(e) && e < 32767 {
+            e.to_u16()
+        } else {
+            32767
+        }
         push_short_key(mut dir, 2048, code)
         if code == 32767 {
+            let enc_ang_deg = 1.0
+            if std.f64.abs(c.to_deg - 1.0) > 1e-12 {
+                enc_ang_deg = c.to_deg
+                if std.f64.abs(c.to_deg - 0.9) < 1e-9 {
+                    push_short_key(mut dir, 2054, 9105)
+                } else if std.f64.abs(c.to_deg - terrio_crs.math.RAD_TO_DEG) < 1e-9 {
+                    push_short_key(mut dir, 2054, 9101)
+                } else {
+                    push_short_key(mut dir, 2054, 32767)
+                    push_double_key(mut dir, mut doubles, 2055, c.to_deg * terrio_crs.math.DEG_TO_RAD)
+                }
+            }
             push_double_key(mut dir, mut doubles, 2057, c.ell.a)
             if c.ell.es != 0.0 {
                 push_double_key(mut dir, mut doubles, 2059, 1.0 / (1.0 - std.f64.sqrt(c.ell.one_es)))
+            } else {
+                push_double_key(mut dir, mut doubles, 2059, 0.0)
+            }
+            if std.f64.abs(c.pm_rad) > 1e-12 {
+                push_double_key(mut dir, mut doubles, 2061, terrio_crs.math.rad_to_deg(c.pm_rad) / enc_ang_deg)
             }
         }
-    } else if !c.is_geocentric {
-        if c.epsg is .Some(e) && e < 32767 {
-            push_short_key(mut dir, 3072, e.to_u16())
+        if c.params.towgs84 is .Some(tw) && (code == 32767 || c.datum_code == 0) {
+            push_towgs84_key(mut dir, mut doubles, tw)
+        }
+    } else if c.is_geocentric {
+        push_double_key(mut dir, mut doubles, 2057, c.ell.a)
+        if c.ell.es != 0.0 {
+            push_double_key(mut dir, mut doubles, 2059, 1.0 / (1.0 - std.f64.sqrt(c.ell.one_es)))
         } else {
-            push_short_key(mut dir, 3072, 32767)
-            push_short_key(mut dir, 3075, method_to_ct(terrio_crs.proj.Projection.method_name(c.proj)))
+            push_double_key(mut dir, mut doubles, 2059, 0.0)
+        }
+        if std.f64.abs(c.pm_rad) > 1e-12 {
+            push_double_key(mut dir, mut doubles, 2061, terrio_crs.math.rad_to_deg(c.pm_rad))
+        }
+        if std.f64.abs(c.to_meter - 1.0) > 1e-12 {
+            if linear_unit_to_geokey(c.to_meter) is .Some(uc) {
+                push_short_key(mut dir, 3076, uc)
+            } else {
+                push_short_key(mut dir, 3076, 32767)
+                push_double_key(mut dir, mut doubles, 3077, c.to_meter)
+            }
+        }
+        if c.params.towgs84 is .Some(tw) {
+            push_towgs84_key(mut dir, mut doubles, tw)
+        }
+    } else {
+        if c.vertical.is_none() && c.epsg is .Some(e) && e < 32767 {
+            push_short_key(mut dir, 3072, e.to_u16())
+            if c.params.towgs84 is .Some(tw) && c.datum_code == 0 {
+                push_towgs84_key(mut dir, mut doubles, tw)
+            }
+        } else {
+            let mshort = terrio_crs.proj.Projection.method_name(c.proj)
+            let p = c.params
+            let .Some(ct_code) = method_to_ct(mshort, p.lat_0) else {
+                fail terrio_crs.proj.CrsError {
+                    message: "GeoKeys: projection method `$mshort` has no GeoTIFF coordinate transformation code"
+                }
+            }
+            if mshort == "omerc" {
+                let has_distinct_gamma = if p.gamma is .Some(g) {
+                    if p.alpha is .Some(al) { std.f64.abs(g - al) > 1e-9 } else { true }
+                } else {
+                    false
+                }
+                if p.no_uoff || p.no_rot || has_distinct_gamma {
+                    fail terrio_crs.proj.CrsError {
+                        message: "GeoKeys: Oblique Mercator with +no_uoff, +no_rot, or distinct +gamma cannot be encoded in GeoTIFF CT 3"
+                    }
+                }
+            }
+            let gcs_code: u16 = if c.geog_code > 0 && c.geog_code < 32767 { c.geog_code.to_u16() } else { 32767 }
+            push_short_key(mut dir, 2048, gcs_code)
             push_double_key(mut dir, mut doubles, 2057, c.ell.a)
             if c.ell.es != 0.0 {
                 push_double_key(mut dir, mut doubles, 2059, 1.0 / (1.0 - std.f64.sqrt(c.ell.one_es)))
+            } else {
+                push_double_key(mut dir, mut doubles, 2059, 0.0)
             }
-            push_double_key(mut dir, mut doubles, 3080, terrio_crs.math.rad_to_deg(c.lam0))
-            push_double_key(mut dir, mut doubles, 3082, c.x0)
-            push_double_key(mut dir, mut doubles, 3083, c.y0)
+            if std.f64.abs(c.pm_rad) > 1e-12 {
+                push_double_key(mut dir, mut doubles, 2061, terrio_crs.math.rad_to_deg(c.pm_rad))
+            }
+            if p.towgs84 is .Some(tw) {
+                push_towgs84_key(mut dir, mut doubles, tw)
+            }
+            push_short_key(mut dir, 3072, 32767)
+            push_short_key(mut dir, 3075, ct_code)
+            if std.f64.abs(c.to_meter - 1.0) > 1e-12 {
+                if linear_unit_to_geokey(c.to_meter) is .Some(uc) {
+                    push_short_key(mut dir, 3076, uc)
+                } else {
+                    push_short_key(mut dir, 3076, 32767)
+                    push_double_key(mut dir, mut doubles, 3077, c.to_meter)
+                }
+            }
+            if ct_code == 15 {
+                // GeoTIFF PolarStereographic (CT 15): 3095 = StraightVertPoleLong, 3081 = lat_ts (or pole if no lat_ts)
+                push_double_key(mut dir, mut doubles, 3095, terrio_crs.math.rad_to_deg(c.lam0))
+                if p.lat_ts is .Some(ts) {
+                    push_double_key(mut dir, mut doubles, 3081, ts)
+                } else {
+                    push_double_key(mut dir, mut doubles, 3081, p.lat_0)
+                    push_double_key(mut dir, mut doubles, 3092, p.k_0)
+                }
+            } else {
+                if p.lat_1 is .Some(l1) {
+                    push_double_key(mut dir, mut doubles, 3078, l1)
+                } else if p.lat_ts is .Some(ts) {
+                    push_double_key(mut dir, mut doubles, 3078, ts)
+                }
+                if p.lat_2 is .Some(l2) {
+                    push_double_key(mut dir, mut doubles, 3079, l2)
+                }
+                if mshort == "omerc" {
+                    if p.lonc is .Some(lc) { push_double_key(mut dir, mut doubles, 3088, lc) }
+                    if p.alpha is .Some(al) { push_double_key(mut dir, mut doubles, 3094, al) }
+                } else {
+                    push_double_key(mut dir, mut doubles, 3080, terrio_crs.math.rad_to_deg(c.lam0))
+                }
+                if std.f64.abs(p.lat_0) > 1e-12 {
+                    push_double_key(mut dir, mut doubles, 3081, p.lat_0)
+                }
+                if std.f64.abs(p.k_0 - 1.0) > 1e-12 {
+                    push_double_key(mut dir, mut doubles, 3092, p.k_0)
+                }
+            }
+            push_double_key(mut dir, mut doubles, 3082, c.x0 / c.to_meter)
+            push_double_key(mut dir, mut doubles, 3083, c.y0 / c.to_meter)
         }
     }
-    if c.vertical is .Some(v) && v.code > 0 && v.code < 32767 {
+    if c.vertical is .Some(v) {
+        if v.code == 0 || v.code >= 32767 {
+            fail terrio_crs.proj.CrsError {
+                message: "GeoKeys: custom vertical CRS `${v.name}` without a standard EPSG code cannot be encoded in VerticalCSTypeGeoKey (4096)"
+            }
+        }
         push_short_key(mut dir, 4096, v.code.to_u16())
     }
+    sort_geokey_dir(mut dir)
     dir[3] = ((dir.len() - 4) / 4).to_u16()
     GeoKeys { directory: dir, doubles, ascii }
 }

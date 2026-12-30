@@ -149,12 +149,14 @@ priv fn build_rotation(
 
 /// Build a Helmert transform from PROJ `+towgs84=dx,dy,dz,rx,ry,rz,ds` (position vector, approximate).
 pub fn Helmert.from_towgs84(dx: f64, dy: f64, dz: f64, rx: f64, ry: f64, rz: f64, ds_ppm: f64) -> Helmert {
-    Helmert {
-        t: Vec3 { x: dx, y: dy, z: dz }
-        r: build_rotation(rx, ry, rz, .PositionVector, .Approximate)
-        scale: 1.0 + ds_ppm * 1e-6
-        pivot: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
-    }
+    Helmert.from_params(
+        Vec3 { x: dx, y: dy, z: dz },
+        Vec3 { x: rx, y: ry, z: rz },
+        ds_ppm,
+        .PositionVector,
+        .Approximate,
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    )
 }
 
 /// Build a general Helmert transform with explicit convention, rotation mode, and pivot.
@@ -268,6 +270,20 @@ pub fn geodetic_from_wgs84(dst_ell: terrio_crs.math.Ell, h: Helmert, lon: f64, l
     let xyz = to_cart(terrio_crs.math.Ell.wgs84(), lon, clamped, z)
     let dst_xyz = Helmert.apply(h, xyz, .Inverse)
     .Some(from_cart(dst_ell, dst_xyz))
+}
+
+/// Build an explicit identity `DatumOp` (matching EPSG null-shift ops like WGS 84 / NAD83 / RGF93).
+pub fn DatumOp.identity(name: str) -> DatumOp {
+    DatumOp {
+        name: name.clone()
+        bounds: [-180.0, -90.0, 180.0, 90.0]
+        accuracy: 0.0
+        offshore: false
+        ballpark: false
+        keeps_height: false
+        has_grid: false
+        steps: []
+    }
 }
 
 /// Build a single `DatumOp` from a `+towgs84` Helmert shift.
@@ -479,9 +495,16 @@ priv fn step_kv_map(rest: str) -> Map<str, str> {
     m
 }
 
-priv fn step_f64(m: Map<str, str>, key: str) -> Option<f64> {
+@derive(Copy)
+priv struct BadStepParam {}
+
+priv fn step_f64(m: Map<str, str>, key: str) -> Option<f64> fails { BadStepParam } {
     if m.get_view(key) is .Some(v) {
-        (try std.num.parse_f64(v.to_owned())).ok()
+        let .Ok(num) = try std.num.parse_f64(v.to_owned()) else { fail BadStepParam {} }
+        if !std.f64.is_finite(num) {
+            fail BadStepParam {}
+        }
+        .Some(num)
     } else {
         .None
     }
@@ -491,25 +514,25 @@ priv fn step_str(m: Map<str, str>, key: str) -> Option<str> {
     if m.get_view(key) is .Some(v) { .Some(v.to_owned()) } else { .None }
 }
 
-priv fn step_ellipsoid(m: Map<str, str>) -> Option<terrio_crs.math.Ell> {
-    if step_f64(m, "R") is .Some(r) {
+priv fn step_ellipsoid(m: Map<str, str>) -> Option<terrio_crs.math.Ell> fails { BadStepParam } {
+    if step_f64(m, "R")? is .Some(r) {
         return .Some(terrio_crs.math.Ell.sphere(r))
     }
-    if step_f64(m, "a") is .Some(a) {
-        if step_f64(m, "rf") is .Some(rf) {
+    if step_f64(m, "a")? is .Some(a) {
+        if step_f64(m, "rf")? is .Some(rf) {
             return .Some(terrio_crs.math.Ell.from_a_rf(a, rf))
         }
-        if step_f64(m, "b") is .Some(b) {
+        if step_f64(m, "b")? is .Some(b) {
             return .Some(terrio_crs.math.Ell.from_a_b(a, b))
         }
-        if step_f64(m, "f") is .Some(f) {
+        if step_f64(m, "f")? is .Some(f) {
             let rf = if f == 0.0 { 0.0 } else { 1.0 / f }
             return .Some(terrio_crs.math.Ell.from_a_rf(a, rf))
         }
-        if step_f64(m, "es") is .Some(es) {
+        if step_f64(m, "es")? is .Some(es) {
             return .Some(terrio_crs.math.Ell.from_a_es(a, es))
         }
-        if step_f64(m, "e") is .Some(e) {
+        if step_f64(m, "e")? is .Some(e) {
             return .Some(terrio_crs.math.Ell.from_a_es(a, e * e))
         }
         if step_str(m, "ellps") is .Some(name) {
@@ -525,8 +548,7 @@ priv fn step_ellipsoid(m: Map<str, str>) -> Option<terrio_crs.math.Ell> {
     .None
 }
 
-/// Parse a `;`-separated PROJ datum step pipeline from the EPSG catalog.
-pub fn parse_steps(spec: str) -> Option<Vec<Step>> {
+priv fn parse_steps_inner(spec: str) -> Option<Vec<Step>> fails { BadStepParam } {
     let out: Vec<Step> = []
     for raw_part in spec.split(";") {
         let part = raw_part.trim()
@@ -551,7 +573,7 @@ pub fn parse_steps(spec: str) -> Option<Vec<Step>> {
         let m = step_kv_map(rest)
         match name {
             "cart" => {
-                let .Some(ell) = step_ellipsoid(m) else { return .None }
+                let .Some(ell) = step_ellipsoid(m)? else { return .None }
                 out.push(.Cart { ell, inv })
             }
             "helmert" | "molobadekas" => {
@@ -565,29 +587,29 @@ pub fn parse_steps(spec: str) -> Option<Vec<Step>> {
                 }
                 let mode: RotationMode = if m.contains("exact") { .Exact } else { .Approximate }
                 let t = Vec3 {
-                    x: step_f64(m, "x") ?? 0.0
-                    y: step_f64(m, "y") ?? 0.0
-                    z: step_f64(m, "z") ?? 0.0
+                    x: step_f64(m, "x")? ?? 0.0
+                    y: step_f64(m, "y")? ?? 0.0
+                    z: step_f64(m, "z")? ?? 0.0
                 }
                 let rot = Vec3 {
-                    x: step_f64(m, "rx") ?? 0.0
-                    y: step_f64(m, "ry") ?? 0.0
-                    z: step_f64(m, "rz") ?? 0.0
+                    x: step_f64(m, "rx")? ?? 0.0
+                    y: step_f64(m, "ry")? ?? 0.0
+                    z: step_f64(m, "rz")? ?? 0.0
                 }
-                let sc = step_f64(m, "s") ?? 0.0
+                let sc = step_f64(m, "s")? ?? 0.0
                 let pivot = Vec3 {
-                    x: step_f64(m, "px") ?? 0.0
-                    y: step_f64(m, "py") ?? 0.0
-                    z: step_f64(m, "pz") ?? 0.0
+                    x: step_f64(m, "px")? ?? 0.0
+                    y: step_f64(m, "py")? ?? 0.0
+                    z: step_f64(m, "pz")? ?? 0.0
                 }
                 let h = Helmert.from_params(t, rot, sc, conv, mode, pivot)
-                let dx = step_f64(m, "dx") ?? 0.0
-                let dy = step_f64(m, "dy") ?? 0.0
-                let dz = step_f64(m, "dz") ?? 0.0
-                let drx = step_f64(m, "drx") ?? 0.0
-                let dry = step_f64(m, "dry") ?? 0.0
-                let drz = step_f64(m, "drz") ?? 0.0
-                let ds = step_f64(m, "ds") ?? 0.0
+                let dx = step_f64(m, "dx")? ?? 0.0
+                let dy = step_f64(m, "dy")? ?? 0.0
+                let dz = step_f64(m, "dz")? ?? 0.0
+                let drx = step_f64(m, "drx")? ?? 0.0
+                let dry = step_f64(m, "dry")? ?? 0.0
+                let drz = step_f64(m, "drz")? ?? 0.0
+                let ds = step_f64(m, "ds")? ?? 0.0
                 let timed = dx != 0.0 || dy != 0.0 || dz != 0.0 || drx != 0.0 || dry != 0.0 || drz != 0.0 || ds != 0.0
                 let rates: Option<HelmertRates> = if timed {
                     .Some(HelmertRates {
@@ -597,7 +619,7 @@ pub fn parse_steps(spec: str) -> Option<Vec<Step>> {
                         dt: Vec3 { x: dx, y: dy, z: dz }
                         drot: Vec3 { x: drx, y: dry, z: drz }
                         ds
-                        epoch: step_f64(m, "t_epoch") ?? 0.0
+                        epoch: step_f64(m, "t_epoch")? ?? 0.0
                         convention: conv
                         mode
                     })
@@ -607,24 +629,24 @@ pub fn parse_steps(spec: str) -> Option<Vec<Step>> {
                 out.push(.Helmert { h, inv, rates })
             }
             "geogoffset" => {
-                let dlon = (step_f64(m, "dlon") ?? 0.0) * terrio_crs.math.SEC_TO_RAD
-                let dlat = (step_f64(m, "dlat") ?? 0.0) * terrio_crs.math.SEC_TO_RAD
-                let dh = step_f64(m, "dh") ?? 0.0
+                let dlon = (step_f64(m, "dlon")? ?? 0.0) * terrio_crs.math.SEC_TO_RAD
+                let dlat = (step_f64(m, "dlat")? ?? 0.0) * terrio_crs.math.SEC_TO_RAD
+                let dh = step_f64(m, "dh")? ?? 0.0
                 out.push(.GeogOffset { dlon, dlat, dh, inv })
             }
             "vertoffset" => {
-                let ell = step_ellipsoid(m) ?? terrio_crs.math.Ell.grs80()
-                let lat0 = terrio_crs.math.deg_to_rad(step_f64(m, "lat_0") ?? 0.0)
-                let lon0 = terrio_crs.math.deg_to_rad(step_f64(m, "lon_0") ?? 0.0)
+                let ell = step_ellipsoid(m)? ?? terrio_crs.math.Ell.grs80()
+                let lat0 = terrio_crs.math.deg_to_rad(step_f64(m, "lat_0")? ?? 0.0)
+                let lon0 = terrio_crs.math.deg_to_rad(step_f64(m, "lon_0")? ?? 0.0)
                 let s = std.f64.sin(lat0)
                 let w = 1.0 - ell.es * s * s
                 let sw = std.f64.sqrt(w)
                 out.push(.VertOffset {
                     lat0
                     lon0
-                    dh: step_f64(m, "dh") ?? 0.0
-                    slope_lat: (step_f64(m, "slope_lat") ?? 0.0) * terrio_crs.math.SEC_TO_RAD
-                    slope_lon: (step_f64(m, "slope_lon") ?? 0.0) * terrio_crs.math.SEC_TO_RAD
+                    dh: step_f64(m, "dh")? ?? 0.0
+                    slope_lat: (step_f64(m, "slope_lat")? ?? 0.0) * terrio_crs.math.SEC_TO_RAD
+                    slope_lon: (step_f64(m, "slope_lon")? ?? 0.0) * terrio_crs.math.SEC_TO_RAD
                     rho0: ell.a * (1.0 - ell.es) / (w * sw)
                     nu0: ell.a / sw
                     inv
@@ -645,4 +667,11 @@ pub fn parse_steps(spec: str) -> Option<Vec<Step>> {
         }
     }
     .Some(out)
+}
+
+/// Parse a `;`-separated PROJ datum step pipeline from the EPSG catalog.
+pub fn parse_steps(spec: str) -> Option<Vec<Step>> {
+    parse_steps_inner(spec) catch {
+        BadStepParam {} => .None
+    }
 }

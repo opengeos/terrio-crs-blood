@@ -415,22 +415,31 @@ pub fn authlat(beta: f64, apa: [f64; 6]) -> f64 {
 
 /// Inverse authalic latitude with Newton refinement for high-flattening ellipsoids (`|n| >= 0.01`).
 pub fn authlat_inverse(beta: f64, apa: [f64; 6], e: f64, one_es: f64, qp: f64) -> f64 {
+    if std.f64.abs(beta) >= HALF_PI {
+        return std.f64.copysign(HALF_PI, beta)
+    }
     let phi = authlat(beta, apa)
     let b = std.f64.sqrt(one_es)
     let n = (1.0 - b) / (1.0 + b)
     if std.f64.abs(n) < 0.01 {
         return phi
     }
+    if std.f64.abs(phi) >= HALF_PI {
+        return std.f64.copysign(HALF_PI, phi)
+    }
     let es = 1.0 - one_es
     let q_div_one_es = std.f64.sin(beta) * qp / one_es
     for _ in 0..10 {
         let (sinphi, cosphi) = std.f64.sin_cos(phi)
+        if std.f64.abs(cosphi) < 1e-12 {
+            break
+        }
         let t = 1.0 - es * (sinphi * sinphi)
         let delta = t * t / (2.0 * cosphi) * (q_div_one_es - sinphi / t - atanh(e * sinphi) / e)
         if !std.f64.is_finite(delta) || std.f64.abs(delta) < 1e-15 {
             break
         }
-        phi += delta
+        phi = std.f64.clamp(phi + delta, -HALF_PI, HALF_PI)
     }
     phi
 }
