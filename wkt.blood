@@ -1117,8 +1117,21 @@ priv fn parse_wkt_explicit(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.p
                 ""
             }
             let ob_tran_inner: Option<str> = if method_raw.starts_with("PROJ ob_tran o_proj=") {
-                let tail: view str = method_raw[20..]
-                .Some(tail.trim())
+                let tail_v: view str = method_raw[20..]
+                let cand = tail_v.trim()
+                let bs = std.bytes.of_str(cand)
+                let ok = !cand.is_empty()
+                for b in bs {
+                    let valid = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+                    if !valid {
+                        ok = false
+                        break
+                    }
+                }
+                if !ok {
+                    fail terrio_crs.proj.CrsError { message: "WKT: invalid ob_tran o_proj identifier `$cand`" }
+                }
+                .Some(cand)
             } else {
                 .None
             }

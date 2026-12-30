@@ -514,8 +514,21 @@ priv fn parse_projjson_explicit(cur: std.json.Cursor, kind: str, depth: u64) -> 
             }
             let mname = ((try meth.opt_str("name")).ok() ?? .None) ?? ""
             let ob_tran_inner: Option<str> = if mname.starts_with("PROJ ob_tran o_proj=") {
-                let tail: view str = mname[20..]
-                .Some(tail.trim())
+                let tail_v: view str = mname[20..]
+                let cand = tail_v.trim()
+                let bs = std.bytes.of_str(cand)
+                let ok = !cand.is_empty()
+                for b in bs {
+                    let valid = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+                    if !valid {
+                        ok = false
+                        break
+                    }
+                }
+                if !ok {
+                    fail terrio_crs.proj.CrsError { message: "PROJJSON: invalid ob_tran o_proj identifier `$cand`" }
+                }
+                .Some(cand)
             } else {
                 .None
             }

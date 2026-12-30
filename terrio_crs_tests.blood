@@ -2191,6 +2191,11 @@ test "CodeRabbit fixes: rotated-pole exports, IAU +geoc/+axis, vgridshift multip
     assert Crs.equivalent(obm_crs, obm_w1)
     assert Crs.equivalent(obm_crs, obm_w2)
     assert Crs.equivalent(obm_crs, obm_pj)
+    // Reject injected parameters in PROJ ob_tran o_proj= method names (WKT2 and PROJJSON)
+    let bad_ob_wkt = Crs.to_wkt2(obm_crs).replace("PROJ ob_tran o_proj=moll", "PROJ ob_tran o_proj=moll +lon_0=99")
+    assert (try Crs.parse(bad_ob_wkt)).is_err()
+    let bad_ob_pj = Crs.to_projjson(obm_crs).replace("PROJ ob_tran o_proj=moll", "PROJ ob_tran o_proj=moll +lon_0=99")
+    assert (try Crs.parse(bad_ob_pj)).is_err()
 
     // WKT1 GEOGCS with non-ob_tran EXTENSION["PROJ4"] preserves AXIS order and AUTHORITY EPSG
     let geog_ext = "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],EXTENSION[\"PROJ4\",\"+proj=longlat +datum=WGS84 +no_defs\"],AUTHORITY[\"EPSG\",\"4326\"]]"
