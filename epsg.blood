@@ -277,6 +277,22 @@ priv fn collect_id_set(ids_csv: str, mut wanted: Set<u32>) {
     }
 }
 
+/// Merge a compound CRS record with its horizontal CRS record into a single `EpsgRecord`.
+pub fn merge_compound_record(code: u32, comp: CompoundRecord, hr: EpsgRecord) -> EpsgRecord {
+    EpsgRecord {
+        code
+        name: comp.name.clone()
+        datum: hr.datum
+        geog: hr.geog
+        op_ids: hr.op_ids.clone()
+        grid_ids: hr.grid_ids.clone()
+        dynamic: hr.dynamic
+        three_d: hr.three_d
+        area: if comp.area.is_some() { comp.area } else { hr.area }
+        proj: hr.proj.clone()
+    }
+}
+
 priv fn lookup_from_text(text: str, code: u32) -> Option<SingleLookup> fails { terrio_crs.proj.CrsError } {
     let c_prefix = "C\t$code\t"
     let k_prefix = "K\t$code\t"
@@ -301,18 +317,7 @@ priv fn lookup_from_text(text: str, code: u32) -> Option<SingleLookup> fails { t
         for line in text.lines() {
             if found_c.is_none() && line.starts_with(h_prefix) {
                 if parse_crs_line(comp.horizontal, line) is .Some(hr) {
-                    found_c = .Some(EpsgRecord {
-                        code
-                        name: comp.name.clone()
-                        datum: hr.datum
-                        geog: hr.geog
-                        op_ids: hr.op_ids
-                        grid_ids: hr.grid_ids
-                        dynamic: hr.dynamic
-                        three_d: hr.three_d
-                        area: if comp.area.is_some() { comp.area } else { hr.area }
-                        proj: hr.proj
-                    })
+                    found_c = .Some(merge_compound_record(code, comp, hr))
                 }
             } else if vert_rec.is_none() && line.starts_with(v_prefix) {
                 vert_rec = parse_vert_line(comp.vertical, line)

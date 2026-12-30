@@ -3,7 +3,7 @@
 
 namespace terrio_crs_wasm
 
-/// Transform a 3D point between two built-in EPSG codes.
+/// Transform a 3D point between two embedded EPSG codes.
 /// Writes `[x, y]` (or `[x, y, z]` if `out.len() >= 3`) into `out`.
 /// Returns `0` on success, `-1` if `out` has fewer than 2 slots, `-2` on CRS/transform error.
 @export("terrio_crs_transform_epsg")
@@ -65,7 +65,7 @@ pub fn transform_spec(
     0
 }
 
-/// Transform a 2D bounding box `(min_x, min_y, max_x, max_y)` between two built-in EPSG codes.
+/// Transform a 2D bounding box `(min_x, min_y, max_x, max_y)` between two embedded EPSG codes.
 /// Writes `[min_x, min_y, max_x, max_y]` into `out` (requires `out.len() >= 4`).
 @export("terrio_crs_transform_bounds")
 pub fn transform_bounds(

@@ -641,7 +641,7 @@ test "antimeridian area-of-use op selection, +axis= round-trips, and 4D transfor
     let multi = Crs {
         name: "Multi-Op Antimeridian Test"
         datum_code: 99997
-        ops: [op_global, op_pacific]
+        ops: [op_global.clone(), op_pacific.clone()]
         ..wgs.clone()
     }
     let tf_multi = Transform.new(multi, wgs)
@@ -654,7 +654,27 @@ test "antimeridian area-of-use op selection, +axis= round-trips, and 4D transfor
     let p_atl = Transform.transform_2d(tf_multi, 0.0, 0.0)?
     assert_near(p_atl.x, -1.0, 1e-6)
 
-    // +axis= round-trips and rejection of unknown axis codes
+    // +axis= explicit orientation matches PROJ / terrio v0.16.1 (unconditional projected axis order) and round-trips
+    let enu_tf = Transform.from_specs("EPSG:4326", "+proj=tmerc +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +axis=enu")?
+    let p_enu = Transform.transform_2d(enu_tf, 16.0, 48.0)?
+    assert_near(p_enu.x, 74624.96247102109, 1e-4)
+    assert_near(p_enu.y, 5318911.573864951, 1e-4)
+
+    let neu_tf = Transform.from_specs("EPSG:4326", "+proj=tmerc +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +axis=neu")?
+    let p_neu = Transform.transform_2d(neu_tf, 16.0, 48.0)?
+    assert_near(p_neu.x, p_enu.y, 1e-6)
+    assert_near(p_neu.y, p_enu.x, 1e-6)
+
+    let wsu_tf = Transform.from_specs("EPSG:4326", "+proj=tmerc +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +axis=wsu")?
+    let p_wsu = Transform.transform_2d(wsu_tf, 16.0, 48.0)?
+    assert_near(p_wsu.x, -p_enu.x, 1e-6)
+    assert_near(p_wsu.y, -p_enu.y, 1e-6)
+
+    let lo31_tf = Transform.from_specs("EPSG:4326", "EPSG:2054")?
+    let p_lo31 = Transform.transform_2d(lo31_tf, 31.0, -29.0)?
+    assert_near(p_lo31.x, 0.0, 1e-4)
+    assert_near(p_lo31.y, 3209269.3238829165, 1e-3)
+
     let axis_specs: Vec<str> = [
         "+proj=tmerc +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +axis=enu",
         "+proj=tmerc +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +axis=neu",
@@ -671,6 +691,30 @@ test "antimeridian area-of-use op selection, +axis= round-trips, and 4D transfor
     }
     let bad_axis = try Crs.from_proj("+proj=tmerc +lat_0=0 +lon_0=15 +datum=WGS84 +axis=xyz")
     assert bad_axis.is_err()
+
+    // Same-datum PROJ +datum=OSGB36 vs EPSG:4277 (datum 6277) is a zero-shift no-op
+    let tf_osgb_same = Transform.from_specs("+proj=longlat +datum=OSGB36", "EPSG:4277")?
+    let p_osgb = Transform.transform_2d(tf_osgb_same, -1.5, 52.5)?
+    assert_near(p_osgb.x, -1.5, 1e-12)
+    assert_near(p_osgb.y, 52.5, 1e-12)
+
+    // Out-of-area points fall back to the first non-grid op, matching PROJ / terrio v0.16.1
+    let tf_out_4289 = Transform.from_specs("EPSG:4289", "EPSG:4326")?
+    let p_out_4289 = Transform.transform_2d(tf_out_4289, 0.0, 0.0)?
+    assert_near(p_out_4289.x, -0.00006930454923408844, 1e-9)
+    assert_near(p_out_4289.y, 0.0041142248269144515, 1e-9)
+    let tf_out_4600 = Transform.from_specs("EPSG:4600", "EPSG:4326")?
+    let p_out_4600 = Transform.transform_2d(tf_out_4600, 0.0, 0.0)?
+    assert_near(p_out_4600.x, 0.0012222222222222224, 1e-9)
+    assert_near(p_out_4600.y, -0.005, 1e-9)
+
+    // Crs.equivalent compares full op lists and grid_ops (not just ops[0])
+    let c_ops_a = Crs { datum_code: 0, ops: [op_global.clone(), op_pacific.clone()], ..wgs.clone() }
+    let c_ops_b = Crs { datum_code: 0, ops: [op_global.clone()], ..wgs.clone() }
+    assert !Crs.equivalent(c_ops_a, c_ops_b)
+    let c_grid_a = Crs { datum_code: 0, ops: [op_global.clone()], grid_ops: [op_pacific], ..wgs.clone() }
+    let c_grid_b = Crs { datum_code: 0, ops: [op_global], grid_ops: [], ..wgs }
+    assert !Crs.equivalent(c_grid_a, c_grid_b)
 
     // Crs.from_epsg_pair works for two non-fast-path catalog codes
     let (c_ca, c_jp) = Crs.from_epsg_pair(2227, 6677)?

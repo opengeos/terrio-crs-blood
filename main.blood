@@ -21,6 +21,10 @@ priv fn usage_text() -> str {
       terrio-crs EPSG:32610 --to EPSG:4326 699960 3900000
       terrio-crs EPSG:7415 --to EPSG:4326 122096.81 486744.86 12.5
       terrio-crs EPSG:3031 --to EPSG:4326 --bounds -1000000 -1000000 1000000 1000000
+
+    Notes:
+      Compound CRS vertical components convert linear units and up/down orientation;
+      geoid / vertical datum shifts are not applied.
     """
 }
 
@@ -32,7 +36,7 @@ priv fn list_text() -> str {
         585 compound CRSs (horizontal + vertical)
         309 vertical CRSs
 
-    Supported +proj= methods (28):
+    Supported +proj= methods (32):
       longlat, geocent, merc, tmerc, utm, lcc, aea, stere, eqdc, laea, sterea,
       somerc, cass, poly, eqc, sinu, bonne, mill, cea, eqearth, omerc, krovak,
       mod_krovak, aeqd, ortho, geos, robin, eck4, natearth, moll, wag4, wag5

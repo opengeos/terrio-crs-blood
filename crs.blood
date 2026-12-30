@@ -62,8 +62,10 @@ pub struct Crs {
 /// Options controlling coordinate transformation axis handling.
 @derive(Copy)
 pub struct TransformOptions {
-    /// When `true` (default), use GIS `(x/lon, y/lat)` order regardless of authority axis order.
+    /// When `true` (default), use GIS `(x/lon, y/lat)` order regardless of EPSG authority geographic axis order.
     /// When `false`, honor authority axis order (`lat, lon` for EPSG geographic CRSs).
+    /// Note: explicit PROJ `+axis=` projected orientations (such as `+axis=wsu` for `EPSG:2054`) are always applied,
+    /// matching PROJ and `terrio` v0.16.1.
     pub always_xy: bool
 }
 
@@ -213,6 +215,28 @@ priv fn resolve_ellipsoid(params: Map<str, str>) -> terrio_crs.math.Ell fails { 
     }
 }
 
+priv fn resolve_datum_code(params: Map<str, str>) -> u32 {
+    if params.contains("towgs84") {
+        return 0
+    }
+    if param_str(params, "datum") is .Some(d) {
+        match d {
+            "WGS84" => 6326
+            "NAD83" => 6269
+            "ETRS89" => 6258
+            "NAD27" => 6267
+            "OSGB36" => 6277
+            "potsdam" => 6314
+            "CH1903" => 6149
+            "CH1903+" => 6150
+            "ED50" => 6230
+            _ => 0
+        }
+    } else {
+        0
+    }
+}
+
 priv fn resolve_ops(ell: terrio_crs.math.Ell, params: Map<str, str>) -> Vec<terrio_crs.datum.DatumOp> fails { terrio_crs.proj.CrsError } {
     let ops: Vec<terrio_crs.datum.DatumOp> = []
     if param_str(params, "towgs84") is .Some(v) {
@@ -221,6 +245,14 @@ priv fn resolve_ops(ell: terrio_crs.math.Ell, params: Map<str, str>) -> Vec<terr
         return ops
     }
     if param_str(params, "datum") is .Some(d) {
+        if d == "NAD83" {
+            ops.push(terrio_crs.datum.DatumOp.identity("NAD83 to WGS 84 (1)"))
+            return ops
+        }
+        if d == "ETRS89" {
+            ops.push(terrio_crs.datum.DatumOp.identity("ETRS89 to WGS 84 (1)"))
+            return ops
+        }
         let h_opt: Option<terrio_crs.datum.Helmert> = match d {
             "OSGB36" => .Some(terrio_crs.datum.Helmert.from_towgs84(446.448, -125.157, 542.060, 0.1502, 0.2470, 0.8421, -20.4894))
             "potsdam" => .Some(terrio_crs.datum.Helmert.from_towgs84(598.1, 73.7, 418.2, 0.202, 0.045, -2.455, 6.7))
@@ -245,6 +277,7 @@ priv fn mk_projected(
     y0: f64,
     to_meter: f64,
     pm_rad: f64,
+    datum_code: u32,
     move ops: Vec<terrio_crs.datum.DatumOp>,
     axis_spec: Option<str>,
 ) -> Crs fails { terrio_crs.proj.CrsError } {
@@ -286,7 +319,7 @@ priv fn mk_projected(
     Crs {
         name: spec.clone()
         epsg: .None
-        datum_code: 0
+        datum_code
         geog_code: 0
         ell
         proj
@@ -317,6 +350,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
         fail terrio_crs.proj.CrsError { message: "PROJ string missing +proj=" }
     }
     let ell = resolve_ellipsoid(params)?
+    let datum_code = resolve_datum_code(params)
     let ops = resolve_ops(ell, params)?
     let lam0 = param_angle(params, "lon_0")? ?? 0.0
     let phi0 = param_angle(params, "lat_0")? ?? 0.0
@@ -351,7 +385,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
         "longlat" | "latlong" => Crs {
             name: spec.clone()
             epsg: .None
-            datum_code: 0
+            datum_code
             geog_code: 0
             ell
             proj: .LongLat
@@ -376,7 +410,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
         "geocent" => Crs {
             name: spec.clone()
             epsg: .None
-            datum_code: 0
+            datum_code
             geog_code: 0
             ell
             proj: .LongLat
@@ -401,11 +435,11 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
         "merc" => {
             let lat_ts = param_angle(params, "lat_ts")?
             let m = terrio_crs.proj.Merc.new(ell, k0, lat_ts)?
-            mk_projected(spec, ell, move .Merc(m), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Merc(m), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "tmerc" => {
             let tm = terrio_crs.proj.Tmerc.new(ell, k0, phi0)
-            mk_projected(spec, ell, move .Tmerc(tm), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Tmerc(tm), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "utm" => {
             let .Some(zone_str) = param_str(params, "zone") else {
@@ -420,7 +454,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
             let south = params.contains("south")
             let utm_y0 = if south { 10_000_000.0 } else { 0.0 }
             let tm = terrio_crs.proj.Tmerc.new(ell, 0.9996, 0.0)
-            mk_projected(spec, ell, move .Tmerc(tm), utm_lam0(zone), 500_000.0, utm_y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Tmerc(tm), utm_lam0(zone), 500_000.0, utm_y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "lcc" => {
             let phi1 = param_angle(params, "lat_1")? ?? 0.0
@@ -432,71 +466,71 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
                 0.0
             }
             let lcc = terrio_crs.proj.Lcc.new(ell, phi0, phi1, phi2, k0)?
-            mk_projected(spec, ell, move .Lcc(lcc), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Lcc(lcc), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "aea" => {
             let phi1 = param_angle(params, "lat_1")? ?? 0.0
             let phi2 = param_angle(params, "lat_2")? ?? 0.0
             let aea = terrio_crs.proj.Aea.new(ell, phi0, phi1, phi2)?
-            mk_projected(spec, ell, move .Aea(aea), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Aea(aea), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "stere" => {
             let lat_ts = param_angle(params, "lat_ts")?
             let st = terrio_crs.proj.Stere.new(ell, phi0, k0, lat_ts)
-            mk_projected(spec, ell, move .Stere(st), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Stere(st), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "eqdc" => {
             let phi1 = param_angle(params, "lat_1")? ?? 0.0
             let phi2 = param_angle(params, "lat_2")? ?? 0.0
             let eq = terrio_crs.proj.Eqdc.new(ell, phi0, phi1, phi2)?
-            mk_projected(spec, ell, move .Eqdc(eq), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Eqdc(eq), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "laea" => {
             let l = terrio_crs.proj.Laea.new(ell, phi0)
-            mk_projected(spec, ell, move .Laea(l), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Laea(l), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "sterea" => {
             let st = terrio_crs.proj.Sterea.new(ell, phi0, k0)?
-            mk_projected(spec, ell, move .Sterea(st), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Sterea(st), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "somerc" => {
             let so = terrio_crs.proj.Somerc.new(ell, phi0, k0)
-            mk_projected(spec, ell, move .Somerc(so), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Somerc(so), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "cass" => {
             let cs = terrio_crs.proj.Cass.new(ell, phi0, params.contains("hyperbolic"))
-            mk_projected(spec, ell, move .Cass(cs), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Cass(cs), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "poly" => {
             let po = terrio_crs.proj.Poly.new(ell, phi0)
-            mk_projected(spec, ell, move .Poly(po), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Poly(po), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "eqc" => {
             let phi1 = param_angle(params, "lat_ts")? ?? 0.0
             let eq = terrio_crs.proj.Eqc.new(ell, phi0, phi1)?
-            mk_projected(spec, ell, move .Eqc(eq), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Eqc(eq), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "sinu" => {
             let si = terrio_crs.proj.Sinu.new(ell)
-            mk_projected(spec, ell, move .Sinu(si), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Sinu(si), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "bonne" => {
             let phi1 = param_angle(params, "lat_1")? ?? 0.0
             let bn = terrio_crs.proj.Bonne.new(ell, phi1)?
-            mk_projected(spec, ell, move .Bonne(bn), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Bonne(bn), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "mill" => {
             let m = terrio_crs.proj.Mill.new(ell)
-            mk_projected(spec, ell, move .Mill(m), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Mill(m), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "cea" => {
             let lat_ts = param_angle(params, "lat_ts")?
             let c = terrio_crs.proj.Cea.new(ell, k0, lat_ts)?
-            mk_projected(spec, ell, move .Cea(c), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Cea(c), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "eqearth" => {
             let eq = terrio_crs.proj.EqEarth.new(ell)
-            mk_projected(spec, ell, move .EqEarth(eq), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .EqEarth(eq), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "omerc" => {
             let cfg = terrio_crs.proj.OmercConfig {
@@ -514,7 +548,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
                 no_off: params.contains("no_uoff") || params.contains("no_off")
             }
             let setup = terrio_crs.proj.Omerc.new(cfg)?
-            mk_projected(spec, ell, move .Omerc(setup.proj), setup.lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Omerc(setup.proj), setup.lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "krovak" | "mod_krovak" => {
             let kr_phi0 = param_angle(params, "lat_0")? ?? 0.863937979737193
@@ -531,16 +565,16 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
             }
             let kr = terrio_crs.proj.Krovak.new(cfg)?
             // PROJ applies +x_0/+y_0 in the southing/westing frame before the non-+czech sign flip.
-            mk_projected(spec, ell, move .Krovak(kr), kr_lam0, x0 * sign, y0 * sign, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Krovak(kr), kr_lam0, x0 * sign, y0 * sign, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "aeqd" => {
             let ae = terrio_crs.proj.Aeqd.new(ell, phi0, params.contains("guam"))
-            mk_projected(spec, ell, move .Aeqd(ae), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Aeqd(ae), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "ortho" => {
             let alpha = param_angle(params, "alpha")? ?? 0.0
             let o = terrio_crs.proj.Ortho.new(ell, phi0, alpha, k0)
-            mk_projected(spec, ell, move .Ortho(o), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Ortho(o), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "geos" => {
             let .Some(h) = param_f64(params, "h")? else {
@@ -553,17 +587,17 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
                 .Some(other) => fail terrio_crs.proj.CrsError { message: "geos +sweep must be x or y, got: $other" }
             }
             let g = terrio_crs.proj.Geos.new(ell, h, sweep_x)?
-            mk_projected(spec, ell, move .Geos(g), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Geos(g), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
-        "robin" => mk_projected(spec, ell, move .Robin, lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+        "robin" => mk_projected(spec, ell, move .Robin, lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         "eck4" => {
             let e = terrio_crs.proj.Eck4 { over: params.contains("over") }
-            mk_projected(spec, ell, move .Eck4(e), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Eck4(e), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
-        "natearth" => mk_projected(spec, ell, move .Natearth, lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+        "natearth" => mk_projected(spec, ell, move .Natearth, lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         "moll" | "wag4" | "wag5" => {
             let m = terrio_crs.proj.Moll.new(proj_name)
-            mk_projected(spec, ell, move .Moll(m), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)?
+            mk_projected(spec, ell, move .Moll(m), lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         _ => fail terrio_crs.proj.CrsError { message: "unsupported projection: +proj=$proj_name" }
     }
@@ -618,18 +652,7 @@ pub fn Crs.from_epsg_with_catalog(cat: terrio_crs.epsg.EpsgCatalog, code: u32) -
         let vr = terrio_crs.epsg.EpsgCatalog.lookup_vertical(cat, comp.vertical)
         let ops = terrio_crs.epsg.EpsgCatalog.resolve_ops(cat, hr.op_ids)?
         let grid_ops = terrio_crs.epsg.EpsgCatalog.resolve_ops(cat, hr.grid_ids)?
-        let merged = terrio_crs.epsg.EpsgRecord {
-            code
-            name: comp.name.clone()
-            datum: hr.datum
-            geog: hr.geog
-            op_ids: hr.op_ids.clone()
-            grid_ids: hr.grid_ids.clone()
-            dynamic: hr.dynamic
-            three_d: hr.three_d
-            area: if comp.area.is_some() { comp.area } else { hr.area }
-            proj: hr.proj.clone()
-        }
+        let merged = terrio_crs.epsg.merge_compound_record(code, comp, hr)
         return crs_from_record(move merged, move ops, move grid_ops, vr)?
     }
     fail terrio_crs.proj.CrsError { message: "EPSG:$code not found in embedded EPSG catalog" }
@@ -787,33 +810,73 @@ priv fn approx(a: f64, b: f64, tol: f64) -> bool {
     std.f64.abs(a - b) <= tol
 }
 
-priv fn apply_first_op(c: Crs, probe: terrio_crs.datum.Vec3) -> Option<terrio_crs.datum.Vec3> {
-    if c.ops.len() > 0 {
-        terrio_crs.datum.DatumOp.apply(c.ops[0], probe, .None, false)
-    } else {
-        .Some(probe)
-    }
+priv fn apply_single_op(op: terrio_crs.datum.DatumOp, probe: terrio_crs.datum.Vec3) -> Option<terrio_crs.datum.Vec3> {
+    terrio_crs.datum.DatumOp.apply(op, probe, .None, false)
 }
 
-priv fn ops_equivalent(a: Crs, b: Crs) -> bool {
-    if a.datum_code != 0 && b.datum_code != 0 {
-        return a.datum_code == b.datum_code
-    }
+priv fn vec3_eq(va: terrio_crs.datum.Vec3, vb: terrio_crs.datum.Vec3) -> bool {
+    approx(va.x, vb.x, 1e-10) && approx(va.y, vb.y, 1e-10) && approx(va.z, vb.z, 1e-4)
+}
+
+priv fn op_pair_eq(oa: terrio_crs.datum.DatumOp, ob: terrio_crs.datum.DatumOp) -> bool {
     let probes: [terrio_crs.datum.Vec3; 2] = [
         terrio_crs.datum.Vec3 { x: 0.1, y: 0.7, z: 0.0 },
         terrio_crs.datum.Vec3 { x: -0.4, y: -0.5, z: 100.0 },
     ]
     for i in 0u64..2 {
         let probe = probes[i]
-        let ra = apply_first_op(a, probe)
-        let rb = apply_first_op(b, probe)
-        match (ra, rb) {
+        match (apply_single_op(oa, probe), apply_single_op(ob, probe)) {
             (.Some(va), .Some(vb)) => {
-                if !approx(va.x, vb.x, 1e-10) || !approx(va.y, vb.y, 1e-10) || !approx(va.z, vb.z, 1e-4) {
+                if !vec3_eq(va, vb) {
                     return false
                 }
             }
             _ => return false
+        }
+    }
+    true
+}
+
+priv fn ops_equivalent(a: Crs, b: Crs) -> bool {
+    if a.datum_code != 0 && b.datum_code != 0 {
+        return a.datum_code == b.datum_code
+    }
+    if a.grid_ops.len() != b.grid_ops.len() {
+        return false
+    }
+    for i in 0u64..a.grid_ops.len() {
+        if a.grid_ops[i].name != b.grid_ops[i].name {
+            return false
+        }
+    }
+    if a.ops.len() <= 1 && b.ops.len() <= 1 {
+        let id = terrio_crs.datum.DatumOp.identity("identity")
+        return if a.ops.len() == 1 && b.ops.len() == 1 {
+            op_pair_eq(a.ops[0], b.ops[0])
+        } else if a.ops.len() == 1 {
+            op_pair_eq(a.ops[0], id)
+        } else if b.ops.len() == 1 {
+            op_pair_eq(id, b.ops[0])
+        } else {
+            true
+        }
+    }
+    if a.ops.len() != b.ops.len() {
+        return false
+    }
+    for i in 0u64..a.ops.len() {
+        let oa = a.ops[i]
+        let ob = b.ops[i]
+        if oa.offshore != ob.offshore || oa.ballpark != ob.ballpark || oa.has_grid != ob.has_grid {
+            return false
+        }
+        for k in 0u64..4 {
+            if !approx(oa.bounds[k], ob.bounds[k], 1e-6) {
+                return false
+            }
+        }
+        if !op_pair_eq(oa, ob) {
+            return false
         }
     }
     true
@@ -917,6 +980,8 @@ priv fn crs_to_geodetic_rad(c: Crs, x_in: f64, y_in: f64, z_in: f64) -> terrio_c
         let lat = terrio_crs.math.deg_to_rad(y_in)
         return terrio_crs.datum.Vec3 { x: lon, y: lat, z }
     }
+    // Explicit PROJ +axis= orientations (e.g. +axis=wsu on EPSG:2054) are part of the projected CRS
+    // coordinate definition and apply unconditionally, matching PROJ and terrio v0.16.1.
     let ax = if c.axis_neg_x { -x_in } else { x_in }
     let ay = if c.axis_neg_y { -y_in } else { y_in }
     let px = if c.axis_swap_xy { ay } else { ax }
@@ -1043,9 +1108,14 @@ priv fn apply_datum_leg(
         }
         return next
     }
-    if c.grid_ops.len() > 0 || (c.datum_code != 0 && c.datum_code != 6326) {
+    if c.grid_ops.len() > 0 {
         fail terrio_crs.proj.CrsError {
             message: "no supported datum transformation for ${c.name} (grid-based shifts are not implemented)"
+        }
+    }
+    if c.datum_code != 0 && c.datum_code != 6326 {
+        fail terrio_crs.proj.CrsError {
+            message: "no datum transformation operations available for ${c.name} (datum EPSG:${c.datum_code})"
         }
     }
     cur
@@ -1084,6 +1154,7 @@ pub fn Transform.transform_4d(tf: Transform, x: f64, y: f64, z: f64, epoch: f64)
 }
 
 /// Transform a 3D coordinate `(x, y, z)`. Honors `always_xy` (default `true` = lon/easting first).
+/// Time-dependent Helmert pipelines use their reference-epoch parameters when no epoch is supplied.
 /// Compound CRS vertical components convert units and up/down orientation; geoid/vertical datum shifts are not applied.
 pub fn Transform.transform_3d(tf: Transform, x: f64, y: f64, z: f64) -> terrio_crs.proj.Point3 fails { terrio_crs.proj.CrsError } {
     transform_inner(tf, x, y, z, .None)?
