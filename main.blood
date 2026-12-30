@@ -223,6 +223,16 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
                         if i > 0 { s.push(",") }
                         std.text.push_u64(mut s, gk.directory[i].to_u64())
                     }
+                    if gk.doubles.len() > 0 {
+                        s.push("\nGeoDoubleParams (${gk.doubles.len()} doubles): ")
+                        for i in 0u64..gk.doubles.len() {
+                            if i > 0 { s.push(",") }
+                            std.text.push_f64_trimmed(mut s, gk.doubles[i], 15)
+                        }
+                    }
+                    if !gk.ascii.is_empty() {
+                        s.push("\nGeoAsciiParams: ${gk.ascii}")
+                    }
                     s.push("\nRound-trip: ${rt.name}\n")
                     s
                 }

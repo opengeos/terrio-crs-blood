@@ -842,7 +842,15 @@ pub fn Projection.method_name(p: Projection) -> str {
         .Robin => "robin"
         .Eck4(_) => "eck4"
         .Natearth => "natearth"
-        .Moll(_) => "moll"
+        .Moll(m) => {
+            if std.f64.abs(m.cp - 3.00896) < 1e-6 {
+                "wag5"
+            } else if std.f64.abs(m.cp - terrio_crs.math.PI) > 1e-6 {
+                "wag4"
+            } else {
+                "moll"
+            }
+        }
     }
 }
 

@@ -1361,6 +1361,112 @@ test "datum-shift export (PROJ4/WKT2/PROJJSON), compound export, and strict GeoK
     assert !Crs.has_north_east_axis_order(c_lonlat)
 }
 
+test "WKT/PROJJSON/GeoKeys edge cases: wag4/wag5, geos sweep=x, geocent, grad+pm, axis order, polar stere, LAEA, strict errors" {
+    let wgs = Crs.from_epsg(4326)?
+
+    // wag4, wag5, and geos +sweep=x round-trip distinctly across WKT1, WKT2, and PROJJSON
+    let extra_specs: Vec<str> = [
+        "+proj=wag4 +lon_0=10 +x_0=100 +y_0=200 +ellps=WGS84 +units=m",
+        "+proj=wag5 +lon_0=-20 +x_0=0 +y_0=0 +ellps=WGS84 +units=m",
+        "+proj=geos +h=35785831 +lon_0=0 +sweep=x +ellps=WGS84 +units=m",
+        "+proj=tmerc +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +ellps=WGS84 +axis=wsu +units=m",
+        "+proj=stere +lat_0=-90 +lon_0=15 +lat_ts=-71 +x_0=0 +y_0=0 +ellps=WGS84 +units=m",
+    ]
+    for sp in extra_specs {
+        let orig = Crs.from_proj(sp)?
+        assert Crs.equivalent(orig, Crs.parse(Crs.to_wkt1(orig))?)
+        assert Crs.equivalent(orig, Crs.parse(Crs.to_wkt2(orig))?)
+        assert Crs.equivalent(orig, Crs.parse(Crs.to_projjson(orig))?)
+    }
+    let wag4 = Crs.from_proj("+proj=wag4 +ellps=WGS84")?
+    let moll = Crs.from_proj("+proj=moll +ellps=WGS84")?
+    assert !Crs.equivalent(wag4, moll)
+
+    // Geocentric WKT1, WKT2 (GEODCRS Cartesian), PROJJSON, and GeoKeys (including ft and towgs84)
+    let gc_pm = Crs.from_proj("+proj=geocent +ellps=airy +pm=2.33722917 +towgs84=1,2,3 +units=ft")?
+    assert Crs.equivalent(gc_pm, Crs.parse(Crs.to_wkt1(gc_pm))?)
+    assert Crs.equivalent(gc_pm, Crs.parse(Crs.to_wkt2(gc_pm))?)
+    assert Crs.equivalent(gc_pm, Crs.parse(Crs.to_projjson(gc_pm))?)
+    let gc_ft = Crs.from_proj("+proj=geocent +ellps=WGS84 +units=ft")?
+    let gk_gc = terrio_crs.geokeys.to_geokeys(gc_ft)?
+    let gc_rt = terrio_crs.geokeys.from_geokeys(gk_gc.directory.view_of(), gk_gc.doubles.view_of(), gk_gc.ascii)?
+    assert Crs.equivalent(gc_ft, gc_rt)
+
+    // Grad geographic CRS with non-zero prime meridian round-trips across WKT1, WKT2, PROJJSON, and GeoKeys
+    let grad_pm = Crs.from_proj("+proj=longlat +ellps=GRS80 +to_deg=0.9 +pm=10")?
+    assert Crs.equivalent(grad_pm, Crs.parse(Crs.to_wkt1(grad_pm))?)
+    assert Crs.equivalent(grad_pm, Crs.parse(Crs.to_wkt2(grad_pm))?)
+    assert Crs.equivalent(grad_pm, Crs.parse(Crs.to_projjson(grad_pm))?)
+    let gk_gpm = terrio_crs.geokeys.to_geokeys(grad_pm)?
+    let gpm_rt = terrio_crs.geokeys.from_geokeys(gk_gpm.directory.view_of(), gk_gpm.doubles.view_of(), gk_gpm.ascii)?
+    assert Crs.equivalent(grad_pm, gpm_rt)
+
+    // Lon-first geographic CRS keeps north_east_axes=false through WKT2 and PROJJSON
+    let lon_first = Crs.from_proj("+proj=longlat +ellps=WGS84")?
+    assert !Crs.has_north_east_axis_order(Crs.parse(Crs.to_wkt2(lon_first))?)
+    assert !Crs.has_north_east_axis_order(Crs.parse(Crs.to_projjson(lon_first))?)
+
+    // 3D geographic CRS (EPSG:4979) emits CS[ellipsoidal,3] in WKT2 and 3 axes in PROJJSON
+    let c4979 = Crs.from_epsg(4979)?
+    assert Crs.to_wkt2(c4979).contains("CS[ellipsoidal,3]")
+    assert Crs.to_projjson(c4979).contains("Ellipsoidal height")
+
+    // Explicit zero BoundCRS replaces EPSG:27700's non-zero OSGB36 shift
+    let wkt_zero_bound = """
+    BOUNDCRS[SOURCECRS[PROJCRS["BNG",ID["EPSG",27700]]],TARGETCRS[GEOGCRS["WGS 84",ID["EPSG",4326]]],ABRIDGEDTRANSFORMATION["Zero",METHOD["Geocentric translations (geog2D domain)",ID["EPSG",9603]],PARAMETER["X-axis translation",0],PARAMETER["Y-axis translation",0],PARAMETER["Z-axis translation",0]]]
+    """
+    let c_zb = Crs.parse(wkt_zero_bound)?
+    let bng = Crs.from_epsg(27700)?
+    let p_zb = Transform.transform_2d(Transform.new(c_zb, wgs), 530000.0, 180000.0)?
+    let p_bng = Transform.transform_2d(Transform.new(bng, wgs), 530000.0, 180000.0)?
+    // Zero shift differs from OSGB36 7-param shift by ~100m (~0.0015 deg)
+    assert std.f64.abs(p_zb.x - p_bng.x) > 5e-4
+
+    // GeoKeys: Polar Stereographic CT 15 (3081=-71, 3095=15), LAEA CT 10 with center keys, and GeogEllipsoidGeoKey 2056
+    let ps_orig = Crs.from_proj("+proj=stere +lat_0=-90 +lon_0=15 +lat_ts=-71 +x_0=0 +y_0=0 +ellps=WGS84 +units=m")?
+    let gk_ps = terrio_crs.geokeys.to_geokeys(ps_orig)?
+    let ps_rt = terrio_crs.geokeys.from_geokeys(gk_ps.directory.view_of(), gk_ps.doubles.view_of(), gk_ps.ascii)?
+    assert Crs.equivalent(ps_orig, ps_rt)
+
+    let laea_dir: Vec<u16> = [
+        1, 1, 0, 8,
+        1024, 0, 1, 1,
+        2048, 0, 1, 32767,
+        2056, 0, 1, 7019,
+        3072, 0, 1, 32767,
+        3075, 0, 1, 10,
+        3088, 34736, 1, 0,
+        3089, 34736, 1, 1,
+        3090, 34736, 1, 2,
+    ]
+    let laea_dbl: Vec<f64> = [10.0, 52.0, 4321000.0]
+    let c_laea_gk = terrio_crs.geokeys.from_geokeys(laea_dir.view_of(), laea_dbl.view_of(), "")?
+    let ref_laea = Crs.from_proj("+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=0 +ellps=GRS80 +units=m")?
+    assert Crs.equivalent(c_laea_gk, ref_laea)
+
+    // Strict rejection tests: non-numeric PARAMETER, truncated GeoKeys doubles, custom vertical in to_geokeys, omerc +no_uoff in to_geokeys
+    let wkt_bad_param = "PROJCS[\"Bad\",GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]],PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"false_easting\",\"500000\"],UNIT[\"metre\",1]]"
+    assert (try Crs.parse(wkt_bad_param)).is_err()
+
+    let trunc_dir: Vec<u16> = [
+        1, 1, 0, 3,
+        1024, 0, 1, 2,
+        2048, 0, 1, 4326,
+        2062, 34736, 7, 0,
+    ]
+    let short_dbl: Vec<f64> = [1.0, 2.0, 3.0]
+    assert (try terrio_crs.geokeys.from_geokeys(trunc_dir.view_of(), short_dbl.view_of(), "")).is_err()
+
+    let custom_v = Crs {
+        vertical: .Some(VerticalSpec { code: 0, name: "Custom Height", datum: 0, to_meter: 1.0, down: false })
+        ..wgs.clone()
+    }
+    assert (try terrio_crs.geokeys.to_geokeys(custom_v)).is_err()
+
+    let omerc_no_uoff = Crs.from_proj("+proj=omerc +lat_0=4 +lonc=115 +alpha=53.31582047222222 +gamma=53.13010236111111 +k=0.99984 +x_0=590476.87 +y_0=442857.65 +no_uoff +ellps=evrstSS +units=m")?
+    assert (try terrio_crs.geokeys.to_geokeys(omerc_no_uoff)).is_err()
+}
+
 test "WKT2 and PROJJSON parameter unit conversion, BoundCRS shifts, depth cap, and authority precedence" {
     let wgs = Crs.from_epsg(4326)?
     let utm10 = Crs.from_epsg(32610)?
