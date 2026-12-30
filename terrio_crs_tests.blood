@@ -2105,6 +2105,29 @@ test "Tier 4 hardening: NTv2 node order, horizontal & PixelIsArea GeoTIFF, malfo
         steps: bad_kind_steps
     }
     assert terrio_crs.datum.DatumOp.apply_with_grids(bad_kind_op, pt_rad, .None, .Forward, grids_map).is_none()
+    // Loaded optional grid that does NOT cover the point must return .None (not silent identity)
+    let .Some(opt_loaded_steps) = terrio_crs.datum.parse_steps("hgridshift grids=@test.gsb") else { assert false; return }
+    let opt_loaded_op = terrio_crs.datum.DatumOp {
+        name: "opt-loaded-oob"
+        bounds: [-180.0, -90.0, 180.0, 90.0]
+        accuracy: 0.1
+        offshore: false
+        ballpark: false
+        keeps_height: false
+        has_grid: true
+        steps: opt_loaded_steps
+    }
+    let pt_outside = terrio_crs.datum.Vec3 {
+        x: terrio_crs.math.deg_to_rad(50.0)
+        y: terrio_crs.math.deg_to_rad(50.0)
+        z: 0.0
+    }
+    assert terrio_crs.datum.DatumOp.apply_with_grids(opt_loaded_op, pt_outside, .None, .Forward, grids_map).is_none()
+    // gstmerc at |dlam| > 90 deg matches terrio v0.16.1 / PROJ gstmerc.cpp atan branch verbatim
+    let tf_gst_far = Transform.from_specs("EPSG:4326", "+proj=gstmerc +lat_0=0 +lon_0=0 +k_0=1 +ellps=intl")?
+    let p_gst_far = Transform.transform_2d(tf_gst_far, 100.0, 10.0)?
+    assert_near(p_gst_far.x, 13186210.136360195, 1e-2)
+    assert_near(p_gst_far.y, -4926264.525504327, 1e-2)
 }
 
 test "Crs.identify_epsg matches untagged PROJ and WKT CRSs to EPSG codes" {

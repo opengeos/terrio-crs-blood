@@ -2,10 +2,21 @@ terrio-crs-blood
 Copyright (c) 2026 Qiusheng Wu and contributors
 Licensed under the MIT License.
 
-This project is a minimal Blood port of terrio-crs (https://github.com/opengeos/terrio, MIT License),
+This project is a Blood port of terrio-crs (https://github.com/opengeos/terrio, MIT License),
 whose projection algorithms and geodetic conversions derive from PROJ (https://proj.org, MIT License)
-and whose embedded EPSG catalog derives from the EPSG Geodetic Parameter Dataset (https://epsg.org)
-as distributed via PROJ 9.9.1 and GDAL 3.13.3.
+and whose embedded CRS catalogs derive from the datasets below as distributed via PROJ 9.9.1 and GDAL 3.13.3.
 
-EPSG Geodetic Parameter Dataset Terms of Use permit redistribution with attribution:
-https://epsg.org/terms-of-use.html
+EPSG Geodetic Parameter Dataset (epsg_data.blood):
+Derived from the EPSG Geodetic Parameter Dataset (https://epsg.org), owned by the International
+Association of Oil & Gas Producers (IOGP), redistributed with attribution under the EPSG Dataset
+Terms of Use: https://epsg.org/terms-of-use.html
+
+Esri projection engine data (extra_catalog_data.blood):
+Derived through PROJ 9.9.1 from Esri's projection engine documentation
+(https://github.com/Esri/projection-engine-db-doc), modified.
+Copyright (c) 2010-2025 Esri.
+Licensed under the Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
+
+IAU 2015 planetary CRS definitions (extra_catalog_data.blood):
+Derived through PROJ 9.9.1's data/sql/iau.sql (Copyright (c) 2021, Hobu Inc; author Even Rouault)
+under PROJ's MIT License, from the IAU Working Group report at https://doi.org/10.1007/s10569-017-9805-5.

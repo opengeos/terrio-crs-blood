@@ -404,6 +404,7 @@ priv fn apply_grid_step(
     }
     let seen_any = false
     let all_optional = true
+    let any_found = false
     for raw in grid_list.split(",") {
         let tok = raw.trim()
         if tok.is_empty() {
@@ -424,6 +425,7 @@ priv fn apply_grid_step(
             return .Some(v)
         }
         if grids.get_view(name) is .Some(gv) {
+            any_found = true
             if kind == "vgridshift" {
                 if gv.kind != .Vertical {
                     return .None
@@ -443,7 +445,7 @@ priv fn apply_grid_step(
             return .None
         }
     }
-    if seen_any && all_optional { .Some(v) } else { .None }
+    if seen_any && all_optional && !any_found { .Some(v) } else { .None }
 }
 
 /// Apply all steps of a `DatumOp`, resolving any `GridPending` steps from `grids`.

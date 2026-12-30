@@ -4,7 +4,10 @@
 
 namespace terrio_crs.grid
 
-const MAX_GRID_BYTES: u64 = 268_435_456
+/// Maximum decoded f64 sample buffer size (and raw file read cap) per shift grid (64 MiB).
+const MAX_GRID_BYTES: u64 = 67_108_864
+/// Maximum aggregate decoded sample memory across all grids loaded by `load_dir` (256 MiB).
+const MAX_DIR_GRID_BYTES: u64 = 268_435_456
 
 /// Kind of shift stored in a grid.
 @derive(Copy, Eq)
@@ -141,7 +144,7 @@ pub fn ShiftGrid.parse_ntv2(bytes: [u8]) -> ShiftGrid fails { terrio_crs.proj.Cr
         if !(lat_inc > 0.0) || !(long_inc > 0.0) || n_lat < s_lat || w_long_w < e_long_w {
             fail terrio_crs.proj.CrsError { message: "NTv2 invalid grid bounds or increment in $sname" }
         }
-        if gs_count == 0 || gs_count > (bytes.len() - pos) / 16 {
+        if gs_count == 0 || gs_count > (bytes.len() - pos) / 16 || gs_count > MAX_GRID_BYTES / 16 {
             fail terrio_crs.proj.CrsError { message: "NTv2 invalid node count in $sname" }
         }
         let rows_f = std.f64.round((n_lat - s_lat) / lat_inc) + 1.0
@@ -278,7 +281,6 @@ priv fn parse_geotiff_inner(bytes: [u8], kind_opt: Option<GridKind>) -> ShiftGri
     let planar: u64 = 1
     let predictor: u64 = 1
     let sample_format: u64 = 1
-    let rows_per_strip: u64 = 0
     let strip_offsets: Vec<u64> = []
     let strip_counts: Vec<u64> = []
     let pixel_scale: Vec<f64> = []
@@ -314,10 +316,6 @@ priv fn parse_geotiff_inner(bytes: [u8], kind_opt: Option<GridKind>) -> ShiftGri
             277 => {
                 let vals = read_tiff_u32_array(bytes, ttype, 1, vpos, le)
                 if vals.len() > 0 { spp = vals[0] }
-            }
-            278 => {
-                let vals = read_tiff_u32_array(bytes, ttype, 1, vpos, le)
-                if vals.len() > 0 { rows_per_strip = vals[0] }
             }
             279 => {
                 strip_counts = read_tiff_u32_array(bytes, ttype, count, vpos, le)
@@ -371,10 +369,10 @@ priv fn parse_geotiff_inner(bytes: [u8], kind_opt: Option<GridKind>) -> ShiftGri
     if strip_offsets.len() == 0 || strip_offsets.len() != strip_counts.len() {
         fail terrio_crs.proj.CrsError { message: "GeoTIFF grid missing strip offsets/byte counts" }
     }
-    let _ = rows_per_strip
 
     let sample_bytes: u64 = bps / 8
-    let max_samples = MAX_GRID_BYTES / sample_bytes
+    // Bound widened f64 storage (`total_samples * 8`) within `MAX_GRID_BYTES`.
+    let max_samples = MAX_GRID_BYTES / 8
     if width > max_samples / spp || height > (max_samples / spp) / width {
         fail terrio_crs.proj.CrsError { message: "GeoTIFF grid dimensions exceed maximum supported size" }
     }
@@ -521,18 +519,36 @@ pub fn load_grid(dir: str, filename: str, kind: Option<GridKind>) -> ShiftGrid n
     parse_geotiff_inner(raw.view_of(), .None)?
 }
 
-/// Scan `dir` and load all valid `.gsb` (NTv2 horizontal) and `.tif` (GeoTIFF vertical/horizontal) shift grids.
+priv fn grid_sample_bytes(g: ShiftGrid) -> u64 {
+    let total: u64 = 0
+    for i in 0u64..g.subgrids.len() {
+        total += g.subgrids[i].data.len() * 8
+    }
+    total
+}
+
+/// Scan `dir` and load all valid `.gsb` (NTv2 horizontal) and `.tif` (GeoTIFF vertical/horizontal) shift grids,
+/// capped at `MAX_DIR_GRID_BYTES` aggregate decoded memory.
 /// Unreadable or unsupported grid files in `dir` are skipped with a warning on stderr so unrelated files do not abort loading.
 pub fn load_dir(dir: str) -> Map<str, ShiftGrid> needs { std.sys.Fs, std.sys.Stdio } fails { terrio_crs.proj.CrsError } {
     let entries = std.sys.Fs.list(dir) catch {
         std.sys.IoError { kind: ik, .. } => fail terrio_crs.proj.CrsError { message: "failed to list grid dir $dir: $ik" }
     }
     let out: Map<str, ShiftGrid> = Map.new()
+    let used_bytes: u64 = 0
     for ent in entries {
         let lower = std.text.ascii_lower_str(ent.name)
         if lower.ends_with(".gsb") || lower.ends_with(".tif") || lower.ends_with(".tiff") {
             match try load_grid(dir, ent.name, .None) {
-                .Ok(g) => out.insert(ent.name.clone(), move g)
+                .Ok(g) => {
+                    let gbytes = grid_sample_bytes(g)
+                    if gbytes > MAX_DIR_GRID_BYTES || used_bytes > MAX_DIR_GRID_BYTES - gbytes {
+                        std.sys.Stdio.eprintln("warning: skipping grid ${ent.name}: directory grid memory budget exceeded")
+                    } else {
+                        used_bytes += gbytes
+                        out.insert(ent.name.clone(), move g)
+                    }
+                }
                 .Err(terrio_crs.proj.CrsError { message }) => {
                     std.sys.Stdio.eprintln("warning: skipping grid ${ent.name}: $message")
                 }

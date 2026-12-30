@@ -51,7 +51,7 @@ pub struct ProjParams {
     pub hyperbolic: bool
     /// AEQD `+guam` flag.
     pub guam: bool
-    /// Eckert IV `+over` flag.
+    /// Eckert IV and Van der Grinten I `+over` flag.
     pub over: bool
     /// Optional 7-parameter `+towgs84` tuple `[dx, dy, dz, rx, ry, rz, ds]`.
     pub towgs84: Option<[f64; 7]>
@@ -1645,7 +1645,7 @@ priv fn apply_datum_leg(
             let reason = if !allow_ballpark {
                 "only grid-based or ballpark shifts exist and allow_ballpark is false"
             } else {
-                "grid-based shifts are not implemented"
+                "no matching shift grid loaded; supply --grid-dir"
             }
             fail terrio_crs.proj.CrsError {
                 message: "no supported datum transformation for ${c.name} ($reason)"
@@ -1659,7 +1659,7 @@ priv fn apply_datum_leg(
     }
     if c.grid_ops.len() > 0 {
         fail terrio_crs.proj.CrsError {
-            message: "no supported datum transformation for ${c.name} (grid-based shifts are not implemented)"
+            message: "no supported datum transformation for ${c.name} (no matching shift grid loaded; supply --grid-dir)"
         }
     }
     if c.datum_code != 0 && c.datum_code != 6326 {
