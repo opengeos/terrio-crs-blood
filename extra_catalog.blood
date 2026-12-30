@@ -1,0 +1,171 @@
+// ESRI (2,591 CRSs) and IAU 2015 (2,201 planetary CRSs) embedded catalog lookups.
+// Decompressed on demand via Blood's `std.compress.zstd`.
+
+namespace terrio_crs.extra
+
+/// Summary counts of the embedded ESRI and IAU 2015 catalogs.
+@derive(Copy)
+pub struct ExtraStats {
+    pub esri_crss: u64
+    pub esri_ops: u64
+    pub iau_crss: u64
+}
+
+priv fn decompress_b64_zst(b64: str, max_out: u64, label: str) -> str fails { terrio_crs.proj.CrsError } {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+        std.Malformed { .. } => fail terrio_crs.proj.CrsError { message: "corrupt embedded $label base64 payload" }
+    }
+    let dec = std.compress.zstd.decompress(raw.view_of(), max_out) catch {
+        e => fail terrio_crs.proj.CrsError { message: "failed to decompress $label catalog: $e" }
+    }
+    std.text.from_utf8(dec) catch {
+        std.Malformed { .. } => fail terrio_crs.proj.CrsError { message: "$label catalog is not valid UTF-8" }
+    }
+}
+
+priv fn try_parse_u32(s: str) -> Option<u32> {
+    let r: Option<u32> = try std.num.parse_u32(s)
+    r
+}
+
+priv fn parse_bounds4(s: str) -> Option<[f64; 4]> {
+    if s.is_empty() {
+        return .None
+    }
+    let parts = s.split(",")
+    if parts.len() != 4 {
+        return .None
+    }
+    let .Ok(w) = try std.num.parse_f64(parts[0]) else { return .None }
+    let .Ok(so) = try std.num.parse_f64(parts[1]) else { return .None }
+    let .Ok(e) = try std.num.parse_f64(parts[2]) else { return .None }
+    let .Ok(n) = try std.num.parse_f64(parts[3]) else { return .None }
+    .Some([w, so, e, n])
+}
+
+/// Count all records in the embedded ESRI and IAU catalogs.
+pub fn stats() -> ExtraStats fails { terrio_crs.proj.CrsError } {
+    let esri_txt = decompress_b64_zst(ESRI_ZST_B64, ESRI_UNCOMPRESSED_MAX, "ESRI")?
+    let ec: u64 = 0
+    let eo: u64 = 0
+    for line in esri_txt.lines() {
+        if line.starts_with("C\t") {
+            ec += 1
+        } else if line.starts_with("O\t") {
+            eo += 1
+        }
+    }
+    let iau_txt = decompress_b64_zst(IAU_ZST_B64, IAU_UNCOMPRESSED_MAX, "IAU")?
+    let ic: u64 = 0
+    for line in iau_txt.lines() {
+        if !line.is_empty() {
+            ic += 1
+        }
+    }
+    ExtraStats { esri_crss: ec, esri_ops: eo, iau_crss: ic }
+}
+
+/// Look up an ESRI CRS (`ESRI:<code>`, e.g. `ESRI:102003`, `ESRI:54030`) from the embedded catalog.
+pub fn lookup_esri(code: u32) -> Option<terrio_crs.epsg.SingleLookup> fails { terrio_crs.proj.CrsError } {
+    let text = decompress_b64_zst(ESRI_ZST_B64, ESRI_UNCOMPRESSED_MAX, "ESRI")?
+    let prefix = "C\t$code\t"
+    let found: Option<terrio_crs.epsg.EpsgRecord> = .None
+    for line in text.lines() {
+        if line.starts_with(prefix) {
+            let parts = line.split("\t")
+            if parts.len() >= 10 {
+                found = .Some(terrio_crs.epsg.EpsgRecord {
+                    code
+                    name: parts[2].clone()
+                    datum: try_parse_u32(parts[3]) ?? 0
+                    geog: try_parse_u32(parts[4]) ?? 0
+                    op_ids: parts[5].clone()
+                    grid_ids: parts[6].clone()
+                    dynamic: parts[7].contains("d")
+                    three_d: parts[7].contains("3")
+                    area: parse_bounds4(parts[8])
+                    proj: parts[9].clone()
+                })
+            }
+            break
+        }
+    }
+    let .Some(rec) = found else { return .None }
+    let wanted: Set<u32> = Set.new()
+    for tok in rec.op_ids.split(",") {
+        if try_parse_u32(tok.trim()) is .Some(id) {
+            let _ = wanted.insert(id)
+        }
+    }
+    let op_map: Map<u32, terrio_crs.datum.DatumOp> = Map.new()
+    if wanted.len() > 0 {
+        for line in text.lines() {
+            if !line.starts_with("O\t") {
+                continue
+            }
+            let parts = line.split("\t")
+            if parts.len() < 7 {
+                continue
+            }
+            let .Some(id) = try_parse_u32(parts[1]) else { continue }
+            if !wanted.contains(id) {
+                continue
+            }
+            let .Some(bounds) = parse_bounds4(parts[2]) else { continue }
+            let .Some(steps) = terrio_crs.datum.parse_steps(parts[5]) else { continue }
+            let has_grid = false
+            for st in steps {
+                if st is .GridPending { .. } {
+                    has_grid = true
+                }
+            }
+            op_map.insert(id, terrio_crs.datum.DatumOp {
+                name: parts[6].clone()
+                bounds
+                accuracy: (try std.num.parse_f64(parts[3])).ok() ?? -1.0
+                offshore: parts[4].contains("o")
+                ballpark: parts[4].contains("b")
+                keeps_height: parts[4].contains("z")
+                has_grid
+                steps
+            })
+        }
+    }
+    let ops: Vec<terrio_crs.datum.DatumOp> = []
+    for tok in rec.op_ids.split(",") {
+        if try_parse_u32(tok.trim()) is .Some(id) {
+            if op_map.get_view(id) is .Some(op) {
+                ops.push(op.to_owned())
+            }
+        }
+    }
+    .Some(terrio_crs.epsg.SingleLookup { record: rec, ops, grid_ops: [], vertical: .None })
+}
+
+/// An IAU 2015 planetary CRS record (Mars, Moon, Sun, Venus, etc.).
+pub struct IauRecord {
+    pub code: u32
+    pub kind: str
+    pub proj: str
+    pub name: str
+}
+
+/// Look up an IAU 2015 planetary CRS (`IAU:<code>` or `IAU_2015:<code>`, e.g. `IAU:49900` Mars).
+pub fn lookup_iau(code: u32) -> Option<IauRecord> fails { terrio_crs.proj.CrsError } {
+    let text = decompress_b64_zst(IAU_ZST_B64, IAU_UNCOMPRESSED_MAX, "IAU")?
+    let prefix = "$code\t"
+    for line in text.lines() {
+        if line.starts_with(prefix) {
+            let parts = line.split("\t")
+            if parts.len() >= 4 {
+                return .Some(IauRecord {
+                    code
+                    kind: parts[1].clone()
+                    proj: parts[2].clone()
+                    name: parts[3].clone()
+                })
+            }
+        }
+    }
+    .None
+}

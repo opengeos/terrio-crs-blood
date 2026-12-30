@@ -55,6 +55,8 @@ pub struct Crs {
     pub axis_swap_xy: bool
     pub axis_neg_x: bool
     pub axis_neg_y: bool
+    /// Optional rotated pole for `+proj=ob_tran +o_proj=longlat`.
+    pub rotated_pole: Option<terrio_crs.proj.Rotation>
 }
 
 /// Options controlling coordinate transformation axis handling.
@@ -305,7 +307,35 @@ priv fn mk_projected(
         axis_swap_xy: swap_xy
         axis_neg_x: neg_x
         axis_neg_y: neg_y
+        rotated_pole: .None
     }
+}
+
+priv fn build_ob_tran_inner_spec(spec: str, o_proj: str) -> str {
+    let out = "+proj=$o_proj"
+    for raw in spec.trim().split(" ") {
+        let tok = raw.trim()
+        if tok.is_empty() {
+            continue
+        }
+        let body = if tok.starts_with("+") {
+            let tail: view str = tok[1..]
+            tail.to_owned()
+        } else {
+            tok
+        }
+        let key = if (try body.find("=")) is .Ok(i) {
+            let kv: view str = body[0..i]
+            kv.to_owned()
+        } else {
+            body.clone()
+        }
+        if key == "proj" || key.starts_with("o_") || key == "lon_0" || key == "x_0" || key == "y_0" || key == "axis" {
+            continue
+        }
+        out.push(" +$body")
+    }
+    out
 }
 
 /// Build a CRS from a PROJ string.
@@ -371,6 +401,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
             axis_swap_xy: false
             axis_neg_x: false
             axis_neg_y: false
+            rotated_pole: .None
         }
         "geocent" => Crs {
             name: spec.clone()
@@ -397,6 +428,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
             axis_swap_xy: false
             axis_neg_x: false
             axis_neg_y: false
+            rotated_pole: .None
         }
         "merc" => {
             let lat_ts = param_angle(params, "lat_ts")?
@@ -564,6 +596,101 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
             let m = terrio_crs.proj.Moll.new(proj_name)
             mk_projected(spec, ell, move .Moll(m), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)
         }
+        "ob_tran" => {
+            let .Some(o_proj) = param_str(params, "o_proj") else {
+                fail terrio_crs.proj.CrsError { message: "+proj=ob_tran requires +o_proj=" }
+            }
+            if o_proj == "ob_tran" {
+                fail terrio_crs.proj.CrsError { message: "+proj=ob_tran cannot nest +o_proj=ob_tran" }
+            }
+            let rot = if params.contains("o_alpha") {
+                let oc = param_angle(params, "o_lon_c")? ?? 0.0
+                let pc = param_angle(params, "o_lat_c")? ?? 0.0
+                let oa = param_angle(params, "o_alpha")? ?? 0.0
+                terrio_crs.proj.Rotation.from_alpha(oc, pc, oa)?
+            } else if params.contains("o_lat_p") {
+                let op = param_angle(params, "o_lon_p")? ?? 0.0
+                let pp = param_angle(params, "o_lat_p")? ?? 0.0
+                terrio_crs.proj.Rotation.from_pole(op, pp)
+            } else if params.contains("o_lon_1") || params.contains("o_lat_1") || params.contains("o_lon_2") || params.contains("o_lat_2") {
+                let l1 = param_angle(params, "o_lon_1")? ?? 0.0
+                let p1 = param_angle(params, "o_lat_1")? ?? 0.0
+                let l2 = param_angle(params, "o_lon_2")? ?? 0.0
+                let p2 = param_angle(params, "o_lat_2")? ?? 0.0
+                terrio_crs.proj.Rotation.from_two_points(l1, p1, l2, p2)?
+            } else {
+                fail terrio_crs.proj.CrsError { message: "+proj=ob_tran requires +o_lat_p, +o_alpha, or +o_lat_1/+o_lat_2" }
+            }
+            if o_proj == "longlat" || o_proj == "latlong" {
+                Crs {
+                    name: spec.clone()
+                    epsg: .None
+                    proj_spec: spec.clone()
+                    datum_code: 0
+                    geog_code: 0
+                    ell
+                    proj: .LongLat
+                    lam0
+                    x0: 0.0
+                    y0: 0.0
+                    to_meter: 1.0
+                    pm_rad
+                    ops
+                    grid_ops: []
+                    area: .None
+                    vertical: .None
+                    is_geographic: true
+                    is_geocentric: false
+                    is_three_d: false
+                    is_dynamic: false
+                    north_east_axes: false
+                    axis_swap_xy: false
+                    axis_neg_x: false
+                    axis_neg_y: false
+                    rotated_pole: .Some(rot)
+                }
+            } else {
+                let inner_spec = build_ob_tran_inner_spec(spec, o_proj)
+                let inner = Crs.from_proj(inner_spec)?
+                let ob = terrio_crs.proj.ObTran { rot, link: Box.new(move inner.proj) }
+                mk_projected(spec, ell, move .ObTran(move ob), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)
+            }
+        }
+        "tmerczoned" => {
+            let .Some(w) = param_f64(params, "width")? else {
+                fail terrio_crs.proj.CrsError { message: "+proj=tmerczoned requires +width=<degrees>" }
+            }
+            let tz = terrio_crs.proj.Tmerczoned.new(ell, k0, w)?
+            mk_projected(spec, ell, move .Tmerczoned(tz), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)
+        }
+        "gnom" => {
+            let g = terrio_crs.proj.Gnom.new(phi0)
+            mk_projected(spec, ell, move .Gnom(g), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)
+        }
+        "vandg" => {
+            let v = terrio_crs.proj.Vandg.new(ell, params.contains("over"))
+            mk_projected(spec, ell, move .Vandg(v), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)
+        }
+        "wintri" => {
+            let lat_1 = param_angle(params, "lat_1")? ?? 0.0
+            let w = terrio_crs.proj.Wintri.new(lat_1)?
+            mk_projected(spec, ell, move .Wintri(w), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)
+        }
+        "wink1" => {
+            let lat_ts = param_angle(params, "lat_ts")? ?? 0.0
+            let w = terrio_crs.proj.Wink1 { cosphi1: std.f64.cos(lat_ts) }
+            mk_projected(spec, ell, move .Wink1(w), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)
+        }
+        "wink2" => {
+            let lat_1 = param_angle(params, "lat_1")? ?? 0.0
+            let w = terrio_crs.proj.Wink2 { cosphi1: std.f64.cos(lat_1) }
+            mk_projected(spec, ell, move .Wink2(w), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)
+        }
+        "gall" => mk_projected(spec, ell, move .Gall, lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)
+        "gstmerc" => {
+            let g = terrio_crs.proj.Gstmerc.new(ell, phi0, k0)
+            mk_projected(spec, ell, move .Gstmerc(g), lam0, x0, y0, to_meter, pm_rad, move ops, axis_spec)
+        }
         _ => fail terrio_crs.proj.CrsError { message: "unsupported projection: +proj=$proj_name" }
     }
 }
@@ -682,22 +809,77 @@ pub fn Crs.from_epsg(code: u32) -> Crs fails { terrio_crs.proj.CrsError } {
     crs_from_record(move found.record, move found.ops, move found.grid_ops, found.vertical)?
 }
 
+/// Build a CRS from an ESRI authority code (`ESRI:<code>`, 2,591 embedded CRSs).
+pub fn Crs.from_esri(code: u32) -> Crs fails { terrio_crs.proj.CrsError } {
+    let .Some(found) = terrio_crs.extra.lookup_esri(code)? else {
+        fail terrio_crs.proj.CrsError { message: "ESRI:$code not found in embedded ESRI catalog" }
+    }
+    let c = crs_from_record(move found.record, move found.ops, move found.grid_ops, .None)?
+    Crs { epsg: .None, ..c }
+}
+
+/// Build a planetary CRS from an IAU 2015 code (`IAU:<code>` or `IAU_2015:<code>`, 2,201 embedded CRSs).
+pub fn Crs.from_iau(code: u32) -> Crs fails { terrio_crs.proj.CrsError } {
+    let .Some(rec) = terrio_crs.extra.lookup_iau(code)? else {
+        fail terrio_crs.proj.CrsError { message: "IAU:$code not found in embedded IAU 2015 catalog" }
+    }
+    let base = Crs.from_proj(rec.proj)?
+    Crs {
+        name: rec.name
+        epsg: .None
+        north_east_axes: if base.is_geographic { true } else { base.north_east_axes }
+        ..base
+    }
+}
+
+priv fn parse_authority_code(raw: str, prefix_len: u64, label: str) -> u32 fails { terrio_crs.proj.CrsError } {
+    let code_view: view str = raw[prefix_len..]
+    std.num.parse_u32(code_view.to_owned()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail terrio_crs.proj.CrsError { message: "invalid $label code: $raw" }
+    }
+}
+
 /// Parse a CRS specification using a preloaded `EpsgCatalog` to avoid repeated decompression.
 pub fn Crs.parse_with_catalog(cat: terrio_crs.epsg.EpsgCatalog, raw: str) -> Crs fails { terrio_crs.proj.CrsError } {
     let s = raw.trim()
     if s.is_empty() {
         fail terrio_crs.proj.CrsError { message: "empty CRS specification" }
     }
+    if s.starts_with("{") {
+        return terrio_crs.projjson.parse_projjson(s)?
+    }
     if s.starts_with("+") {
         return Crs.from_proj(s)?
     }
+    let upper = std.text.ascii_upper_str(s)
+    if upper.starts_with("PROJCS[")
+        || upper.starts_with("GEOGCS[")
+        || upper.starts_with("GEOCCS[")
+        || upper.starts_with("COMPD_CS[")
+        || upper.starts_with("PROJCRS[")
+        || upper.starts_with("GEOGCRS[")
+        || upper.starts_with("GEODCRS[")
+        || upper.starts_with("COMPOUNDCRS[")
+        || upper.starts_with("BOUNDCRS[")
+    {
+        return terrio_crs.wkt.parse_wkt(s)?
+    }
     let lower = std.text.ascii_lower_str(s)
     if lower.starts_with("epsg:") {
-        let code_view: view str = lower[5..]
-        let code = std.num.parse_u32(code_view.to_owned()) catch {
-            std.Malformed { .. } | std.Overflow { .. } => fail terrio_crs.proj.CrsError { message: "invalid EPSG code: $s" }
-        }
+        let code = parse_authority_code(lower, 5, "EPSG")?
         return Crs.from_epsg_with_catalog(cat, code)?
+    }
+    if lower.starts_with("esri:") {
+        let code = parse_authority_code(lower, 5, "ESRI")?
+        return Crs.from_esri(code)?
+    }
+    if lower.starts_with("iau:") {
+        let code = parse_authority_code(lower, 4, "IAU")?
+        return Crs.from_iau(code)?
+    }
+    if lower.starts_with("iau_2015:") {
+        let code = parse_authority_code(lower, 9, "IAU_2015")?
+        return Crs.from_iau(code)?
     }
     match lower {
         "wgs84" | "crs84" | "ogc:crs84" => {
@@ -712,11 +894,11 @@ pub fn Crs.parse_with_catalog(cat: terrio_crs.epsg.EpsgCatalog, raw: str) -> Crs
         "etrs89" => Crs.from_epsg_with_catalog(cat, 4258)?
         "nad27" => Crs.from_epsg_with_catalog(cat, 4267)?
         "web_mercator" | "webmercator" => Crs.from_epsg_with_catalog(cat, 3857)?
-        _ => fail terrio_crs.proj.CrsError { message: "unrecognized CRS specification: $s (expected EPSG:<code> or +proj=...)" }
+        _ => fail terrio_crs.proj.CrsError { message: "unrecognized CRS specification: $s (expected EPSG/ESRI/IAU:<code>, +proj=..., WKT, or PROJJSON)" }
     }
 }
 
-/// Parse a CRS specification: `EPSG:<code>`, common aliases (`WGS84`, `NAD83`, `ETRS89`, `WEB_MERCATOR`),
+/// Parse a CRS specification: `EPSG:<code>`, `ESRI:<code>`, `IAU:<code>`, common aliases,
 /// `+proj=...` strings, WKT1/WKT2, or PROJJSON.
 pub fn Crs.parse(raw: str) -> Crs fails { terrio_crs.proj.CrsError } {
     let s = raw.trim()
@@ -744,11 +926,20 @@ pub fn Crs.parse(raw: str) -> Crs fails { terrio_crs.proj.CrsError } {
     }
     let lower = std.text.ascii_lower_str(s)
     if lower.starts_with("epsg:") {
-        let code_view: view str = lower[5..]
-        let code = std.num.parse_u32(code_view.to_owned()) catch {
-            std.Malformed { .. } | std.Overflow { .. } => fail terrio_crs.proj.CrsError { message: "invalid EPSG code: $s" }
-        }
+        let code = parse_authority_code(lower, 5, "EPSG")?
         return Crs.from_epsg(code)?
+    }
+    if lower.starts_with("esri:") {
+        let code = parse_authority_code(lower, 5, "ESRI")?
+        return Crs.from_esri(code)?
+    }
+    if lower.starts_with("iau:") {
+        let code = parse_authority_code(lower, 4, "IAU")?
+        return Crs.from_iau(code)?
+    }
+    if lower.starts_with("iau_2015:") {
+        let code = parse_authority_code(lower, 9, "IAU_2015")?
+        return Crs.from_iau(code)?
     }
     match lower {
         "wgs84" | "crs84" | "ogc:crs84" => {
@@ -763,7 +954,7 @@ pub fn Crs.parse(raw: str) -> Crs fails { terrio_crs.proj.CrsError } {
         "etrs89" => Crs.from_epsg(4258)?
         "nad27" => Crs.from_epsg(4267)?
         "web_mercator" | "webmercator" => Crs.from_epsg(3857)?
-        _ => fail terrio_crs.proj.CrsError { message: "unrecognized CRS specification: $s (expected EPSG:<code>, +proj=..., WKT, or PROJJSON)" }
+        _ => fail terrio_crs.proj.CrsError { message: "unrecognized CRS specification: $s (expected EPSG/ESRI/IAU:<code>, +proj=..., WKT, or PROJJSON)" }
     }
 }
 
@@ -894,9 +1085,14 @@ priv fn crs_to_geodetic_rad(c: Crs, x_in: f64, y_in: f64, z_in: f64) -> terrio_c
         return terrio_crs.datum.Vec3 { x: g.x + c.pm_rad, y: g.y, z: g.z }
     }
     if c.is_geographic {
-        let lon = terrio_crs.math.deg_to_rad(x_in) + c.pm_rad
-        let lat = terrio_crs.math.deg_to_rad(y_in)
-        return terrio_crs.datum.Vec3 { x: lon, y: lat, z }
+        let lon_in = terrio_crs.math.deg_to_rad(x_in)
+        let lat_in = terrio_crs.math.deg_to_rad(y_in)
+        if c.rotated_pole is .Some(rot) {
+            let lp = terrio_crs.proj.Rotation.inv(rot, lon_in, lat_in)
+            let lon = terrio_crs.math.adjlon(lp.x + c.lam0) + c.pm_rad
+            return terrio_crs.datum.Vec3 { x: lon, y: lp.y, z }
+        }
+        return terrio_crs.datum.Vec3 { x: lon_in + c.pm_rad, y: lat_in, z }
     }
     let ax = if c.axis_neg_x { -x_in } else { x_in }
     let ay = if c.axis_neg_y { -y_in } else { y_in }
@@ -928,6 +1124,15 @@ priv fn geodetic_rad_to_crs(c: Crs, lon_in: f64, lat: f64, z_in: f64) -> terrio_
         }
     }
     if c.is_geographic {
+        if c.rotated_pole is .Some(rot) {
+            let lam = terrio_crs.math.adjlon(lon - c.lam0)
+            let r = terrio_crs.proj.Rotation.fwd(rot, lam, lat)
+            return terrio_crs.proj.Point3 {
+                x: terrio_crs.math.rad_to_deg(r.x)
+                y: terrio_crs.math.rad_to_deg(r.y)
+                z: z_out
+            }
+        }
         return terrio_crs.proj.Point3 {
             x: terrio_crs.math.rad_to_deg(terrio_crs.math.adjlon(lon))
             y: terrio_crs.math.rad_to_deg(lat)
@@ -1052,6 +1257,111 @@ priv fn transform_inner(
 /// Transform a 4D coordinate `(x, y, z, epoch_year)` using time-dependent Helmert rates when present.
 pub fn Transform.transform_4d(tf: Transform, x: f64, y: f64, z: f64, epoch: f64) -> terrio_crs.proj.Point3 fails { terrio_crs.proj.CrsError } {
     transform_inner(tf, x, y, z, .Some(epoch))?
+}
+
+priv fn try_grid_ops(
+    grid_ops: Vec<terrio_crs.datum.DatumOp>,
+    cur: terrio_crs.datum.Vec3,
+    epoch: Option<f64>,
+    dir: terrio_crs.datum.Direction,
+    grids: Map<str, terrio_crs.grid.ShiftGrid>,
+) -> Option<terrio_crs.datum.Vec3> {
+    if grids.len() == 0 || grid_ops.len() == 0 {
+        return .None
+    }
+    let lon_deg = terrio_crs.math.rad_to_deg(terrio_crs.math.adjlon(cur.x))
+    let lat_deg = terrio_crs.math.rad_to_deg(cur.y)
+    for i in 0u64..grid_ops.len() {
+        let op = grid_ops[i]
+        if terrio_crs.datum.DatumOp.contains(op, lon_deg, lat_deg) {
+            if terrio_crs.datum.DatumOp.apply_with_grids(op, cur, epoch, dir, grids) is .Some(next) {
+                return .Some(next)
+            }
+        }
+    }
+    .None
+}
+
+/// Transform a 3D/4D coordinate, preferring shift grids from `grids` when available for datum ops.
+pub fn Transform.transform_3d_with_grids(
+    tf: Transform,
+    x_in: f64,
+    y_in: f64,
+    z_in: f64,
+    epoch: Option<f64>,
+    grids: Map<str, terrio_crs.grid.ShiftGrid>,
+) -> terrio_crs.proj.Point3 fails { terrio_crs.proj.CrsError } {
+    let swap_src = !tf.always_xy && tf.src.north_east_axes && !tf.src.axis_swap_xy
+    let x = if swap_src { y_in } else { x_in }
+    let y = if swap_src { x_in } else { y_in }
+    let cur = crs_to_geodetic_rad(tf.src, x, y, z_in)?
+
+    if !same_datum(tf.src, tf.dst) {
+        if try_grid_ops(tf.src.grid_ops, cur, epoch, .Forward, grids) is .Some(next) {
+            cur = next
+        } else if tf.src.ops.len() > 0 {
+            let lon_deg = terrio_crs.math.rad_to_deg(terrio_crs.math.adjlon(cur.x))
+            let lat_deg = terrio_crs.math.rad_to_deg(cur.y)
+            if select_op_index(tf.src.ops, lon_deg, lat_deg) is .Some(idx) {
+                let .Some(next) = terrio_crs.datum.DatumOp.apply(tf.src.ops[idx], cur, epoch, false) else {
+                    fail terrio_crs.proj.CrsError { message: "datum conversion to WGS 84 failed" }
+                }
+                cur = next
+            }
+        }
+        if try_grid_ops(tf.dst.grid_ops, cur, epoch, .Inverse, grids) is .Some(next) {
+            cur = next
+        } else if tf.dst.ops.len() > 0 {
+            let lon_deg = terrio_crs.math.rad_to_deg(terrio_crs.math.adjlon(cur.x))
+            let lat_deg = terrio_crs.math.rad_to_deg(cur.y)
+            if select_op_index(tf.dst.ops, lon_deg, lat_deg) is .Some(idx) {
+                let .Some(next) = terrio_crs.datum.DatumOp.apply(tf.dst.ops[idx], cur, epoch, true) else {
+                    fail terrio_crs.proj.CrsError { message: "datum conversion from WGS 84 failed" }
+                }
+                cur = next
+            }
+        }
+    }
+
+    let out = geodetic_rad_to_crs(tf.dst, cur.x, cur.y, cur.z)?
+    let swap_dst = !tf.always_xy && tf.dst.north_east_axes && !tf.dst.axis_swap_xy
+    if swap_dst {
+        terrio_crs.proj.Point3 { x: out.y, y: out.x, z: out.z }
+    } else {
+        out
+    }
+}
+
+/// Identify the closest matching EPSG code in `cat` for an untagged CRS (e.g. from WKT or PROJ4).
+pub fn Crs.identify_epsg(cat: terrio_crs.epsg.EpsgCatalog, c: Crs) -> Option<u32> {
+    if c.epsg is .Some(code) {
+        return .Some(code)
+    }
+    let want_method = if c.is_geocentric {
+        "geocent"
+    } else if c.is_geographic {
+        "longlat"
+    } else {
+        terrio_crs.proj.Projection.method_name(c.proj)
+    }
+    let tag_primary = "+proj=$want_method"
+    let check_utm = want_method == "tmerc"
+    let keys = cat.crs_lines.keys_view()
+    for code in keys {
+        let .Some(line_view) = cat.crs_lines.get_view(code) else { continue }
+        let line = line_view.to_owned()
+        let matches_method = line.contains(tag_primary) || (check_utm && line.contains("+proj=utm"))
+        if !matches_method {
+            continue
+        }
+        let cand_res = try Crs.from_epsg_with_catalog(cat, code)
+        if cand_res is .Ok(cand) {
+            if Crs.equivalent(c, cand) {
+                return .Some(code)
+            }
+        }
+    }
+    .None
 }
 
 /// Transform a 3D coordinate `(x, y, z)`. Honors `always_xy` (default `true` = lon/easting first).

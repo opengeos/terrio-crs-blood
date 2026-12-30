@@ -812,6 +812,15 @@ pub enum Projection {
     Eck4(Eck4)
     Natearth
     Moll(Moll)
+    ObTran(ObTran)
+    Tmerczoned(Tmerczoned)
+    Gnom(Gnom)
+    Vandg(Vandg)
+    Wintri(Wintri)
+    Wink1(Wink1)
+    Wink2(Wink2)
+    Gall
+    Gstmerc(Gstmerc)
 }
 
 pub fn Projection.method_name(p: Projection) -> str {
@@ -843,6 +852,15 @@ pub fn Projection.method_name(p: Projection) -> str {
         .Eck4(_) => "eck4"
         .Natearth => "natearth"
         .Moll(_) => "moll"
+        .ObTran(_) => "ob_tran"
+        .Tmerczoned(_) => "tmerczoned"
+        .Gnom(_) => "gnom"
+        .Vandg(_) => "vandg"
+        .Wintri(_) => "wintri"
+        .Wink1(_) => "wink1"
+        .Wink2(_) => "wink2"
+        .Gall => "gall"
+        .Gstmerc(_) => "gstmerc"
     }
 }
 
@@ -875,6 +893,15 @@ pub fn Projection.fwd(p: Projection, lam: f64, phi: f64) -> Option<Point2> {
         .Eck4(e) => Eck4.fwd(e, lam, phi)
         .Natearth => natearth_fwd(lam, phi)
         .Moll(m) => Moll.fwd(m, lam, phi)
+        .ObTran(ob) => ObTran.fwd(ob, lam, phi)
+        .Tmerczoned(tz) => Tmerczoned.fwd(tz, lam, phi)
+        .Gnom(g) => Gnom.fwd(g, lam, phi)
+        .Vandg(v) => Vandg.fwd(v, lam, phi)
+        .Wintri(w) => Wintri.fwd(w, lam, phi)
+        .Wink1(w) => Wink1.fwd(w, lam, phi)
+        .Wink2(w) => Wink2.fwd(w, lam, phi)
+        .Gall => gall_fwd(lam, phi)
+        .Gstmerc(g) => Gstmerc.fwd(g, lam, phi)
     }
 }
 
@@ -907,5 +934,14 @@ pub fn Projection.inv(p: Projection, x: f64, y: f64) -> Option<Point2> {
         .Eck4(e) => Eck4.inv(e, x, y)
         .Natearth => natearth_inv(x, y)
         .Moll(m) => Moll.inv(m, x, y)
+        .ObTran(ob) => ObTran.inv(ob, x, y)
+        .Tmerczoned(tz) => Tmerczoned.inv(tz, x, y)
+        .Gnom(g) => Gnom.inv(g, x, y)
+        .Vandg(v) => Vandg.inv(v, x, y)
+        .Wintri(w) => Wintri.inv(w, x, y)
+        .Wink1(w) => Wink1.inv(w, x, y)
+        .Wink2(w) => Wink2.inv(w, x, y)
+        .Gall => gall_inv(x, y)
+        .Gstmerc(g) => Gstmerc.inv(g, x, y)
     }
 }

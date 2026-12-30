@@ -5,42 +5,43 @@ namespace terrio_crs
 
 priv fn usage_text() -> str {
     """
-    terrio-crs-blood (minimal Blood port of terrio-crs)
+    terrio-crs-blood (Blood port of terrio-crs)
 
     Usage:
-      terrio-crs <SRC> --to <DST> [--epoch <YEAR>] [--authority-order] <X> <Y> [Z]
+      terrio-crs <SRC> --to <DST> [--epoch <YEAR>] [--grid-dir <DIR>] [--authority-order] <X> <Y> [Z]
       terrio-crs <SRC> --to <DST> --bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>
       terrio-crs <SRC> --to <DST>              (reads `x y [z]` lines from stdin)
       terrio-crs --info <CRS>                  (inspect a CRS definition)
+      terrio-crs --identify <CRS>              (match an untagged CRS to an EPSG code)
       terrio-crs --to-wkt1 <CRS>               (export CRS as WKT1)
       terrio-crs --to-wkt2 <CRS>               (export CRS as WKT2:2019)
       terrio-crs --to-projjson <CRS>           (export CRS as PROJJSON v0.7)
       terrio-crs --to-proj <CRS>               (export CRS as PROJ4 string)
       terrio-crs --to-geokeys <CRS>            (export CRS as GeoTIFF GeoKeys)
-      terrio-crs --catalog-stats               (show embedded EPSG catalog size)
+      terrio-crs --catalog-stats               (show embedded EPSG/ESRI/IAU catalog sizes)
       terrio-crs --list                        (list supported +proj= methods)
       terrio-crs --help
 
     Examples:
       terrio-crs EPSG:4326 --to EPSG:3857 -122.4194 37.7749
-      terrio-crs EPSG:32610 --to EPSG:4326 699960 3900000
-      terrio-crs EPSG:7415 --to EPSG:4326 122096.81 486744.86 12.5
-      terrio-crs EPSG:3031 --to EPSG:4326 --bounds -1000000 -1000000 1000000 1000000
+      terrio-crs EPSG:4326 --to ESRI:54030 -73.9857 40.7484
+      terrio-crs IAU:49900 --to "+proj=merc +R=3396190" 10 20
+      terrio-crs --identify "+proj=utm +zone=10 +datum=WGS84 +units=m"
     """
 }
 
 priv fn list_text() -> str {
     """
-    Embedded EPSG catalog:
-      8,545 EPSG CRSs (geographic, projected, geocentric)
-      5,518 datum transformations (Helmert, time-dependent 15-param, Molodensky-Badekas, GeogOffset, VertOffset)
-        585 compound CRSs (horizontal + vertical)
-        309 vertical CRSs
+    Embedded CRS catalogs:
+      8,545 EPSG CRSs (geographic, projected, geocentric) + 5,518 datum ops + 585 compounds + 309 verticals
+      2,591 ESRI CRSs (ESRI:<code>) + 757 datum ops
+      2,201 IAU 2015 planetary CRSs (IAU:<code> / IAU_2015:<code>)
 
-    Supported +proj= methods (28):
+    Supported +proj= methods (37):
       longlat, geocent, merc, tmerc, utm, lcc, aea, stere, eqdc, laea, sterea,
       somerc, cass, poly, eqc, sinu, bonne, mill, cea, eqearth, omerc, krovak,
-      mod_krovak, aeqd, ortho, geos, robin, eck4, natearth, moll, wag4, wag5
+      mod_krovak, aeqd, ortho, geos, robin, eck4, natearth, moll, wag4, wag5,
+      ob_tran, tmerczoned, gnom, vandg, wintri, wink1, wink2, gall, gstmerc
     """
 }
 
@@ -95,7 +96,25 @@ pub fn format_crs_info(c: Crs) -> str {
     out
 }
 
-priv fn format_point_line(tf: Transform, x: f64, y: f64, z_opt: Option<f64>, epoch_opt: Option<f64>) -> str fails { terrio_crs.proj.CrsError } {
+priv fn format_point_line(
+    tf: Transform,
+    x: f64,
+    y: f64,
+    z_opt: Option<f64>,
+    epoch_opt: Option<f64>,
+    grids: Map<str, terrio_crs.grid.ShiftGrid>,
+) -> str fails { terrio_crs.proj.CrsError } {
+    if grids.len() > 0 {
+        let z = z_opt ?? 0.0
+        let p = Transform.transform_3d_with_grids(tf, x, y, z, epoch_opt, grids)?
+        let sx = fmt_coord(p.x, tf.dst.is_geographic)
+        let sy = fmt_coord(p.y, tf.dst.is_geographic)
+        if z_opt.is_some() {
+            let sz = fmt_coord(p.z, false)
+            return "$sx $sy $sz\n"
+        }
+        return "$sx $sy\n"
+    }
     if z_opt is .Some(z) {
         let p = if epoch_opt is .Some(ep) {
             Transform.transform_4d(tf, x, y, z, ep)?
@@ -151,7 +170,7 @@ pub fn transform_lines(tf: Transform, input: str) -> str fails { terrio_crs.proj
         } else {
             .None
         }
-        out.push(format_point_line(tf, x, y, z_opt, .None)?)
+        out.push(format_point_line(tf, x, y, z_opt, .None, Map.new())?)
     }
     out
 }
@@ -169,7 +188,7 @@ priv fn write_stdout(s: str) -> u8 needs { std.sys.Stdio } {
     0
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     if args.len() == 0 {
         return write_stdout(usage_text())
     }
@@ -186,7 +205,8 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
             let nc = terrio_crs.epsg.EpsgCatalog.crs_count(cat)
             let no = terrio_crs.epsg.EpsgCatalog.op_count(cat)
             let nk = terrio_crs.epsg.EpsgCatalog.compound_count(cat)
-            "EPSG CRSs: $nc\nDatum ops: $no\nCompounds: $nk\n"
+            let ex = terrio_crs.extra.stats()?
+            "EPSG CRSs:     $nc\nEPSG ops:      $no\nCompounds:     $nk\nESRI CRSs:     ${ex.esri_crss}\nESRI ops:      ${ex.esri_ops}\nIAU 2015 CRSs: ${ex.iau_crss}\n"
         } catch {
             terrio_crs.proj.CrsError { message } => {
                 std.sys.Stdio.eprintln("error: $message")
@@ -194,6 +214,27 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
             }
         }
         return write_stdout(stats)
+    }
+    if first == "--identify" {
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("error: --identify requires a CRS specification")
+            return 2
+        }
+        let line = try {
+            let c = Crs.parse(args[1])?
+            let cat = terrio_crs.epsg.EpsgCatalog.load()?
+            if Crs.identify_epsg(cat, c) is .Some(code) {
+                "EPSG:$code\n"
+            } else {
+                "no matching EPSG code found\n"
+            }
+        } catch {
+            terrio_crs.proj.CrsError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                return 1
+            }
+        }
+        return write_stdout(line)
     }
     if first == "--info" || first == "--to-wkt1" || first == "--to-wkt2" || first == "--to-projjson" || first == "--to-proj" || first == "--to-geokeys" {
         if args.len() != 2 {
@@ -230,6 +271,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     }
     let always_xy = true
     let epoch_opt: Option<f64> = .None
+    let grid_dir_opt: Option<str> = .None
     let clean_args: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
@@ -246,6 +288,9 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
             }
             epoch_opt = .Some(ep)
             i += 2
+        } else if a == "--grid-dir" && i + 1 < args.len() {
+            grid_dir_opt = .Some(args[i + 1].clone())
+            i += 2
         } else {
             clean_args.push(a.clone())
             i += 1
@@ -254,6 +299,16 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     if clean_args.len() < 3 || clean_args[1] != "--to" {
         std.sys.Stdio.eprintln("error: expected `<SRC> --to <DST> [<X> <Y> [Z]]`")
         return 2
+    }
+    let grids: Map<str, terrio_crs.grid.ShiftGrid> = if grid_dir_opt is .Some(gdir) {
+        terrio_crs.grid.load_dir(gdir) catch {
+            terrio_crs.proj.CrsError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                return 1
+            }
+        }
+    } else {
+        Map.new()
     }
     let src_spec = clean_args[0]
     let dst_spec = clean_args[2]
@@ -329,7 +384,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
         } else {
             .None
         }
-        format_point_line(tf, x, y, z_opt, epoch_opt)?
+        format_point_line(tf, x, y, z_opt, epoch_opt, grids)?
     } catch {
         terrio_crs.proj.CrsError { message } => {
             std.sys.Stdio.eprintln("error: $message")
@@ -339,6 +394,6 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     write_stdout(line)
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     run_cli(std.os.args())
 }

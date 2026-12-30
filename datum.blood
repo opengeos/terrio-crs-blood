@@ -376,6 +376,76 @@ pub fn DatumOp.apply(op: DatumOp, pt: Vec3, epoch: Option<f64>, reverse: bool) -
     .Some(cur)
 }
 
+priv fn apply_grid_step(
+    kind: str,
+    grid_list: str,
+    v: Vec3,
+    dir: Direction,
+    grids: Map<str, terrio_crs.grid.ShiftGrid>,
+) -> Option<Vec3> {
+    let optional_seen = false
+    for raw in grid_list.split(",") {
+        let tok = raw.trim()
+        if tok.is_empty() {
+            continue
+        }
+        let is_opt = tok.starts_with("@")
+        let name = if is_opt {
+            optional_seen = true
+            let tail: view str = tok[1..]
+            tail.to_owned()
+        } else {
+            tok
+        }
+        if name == "null" {
+            return .Some(v)
+        }
+        if grids.get_view(name) is .Some(gv) {
+            let g = gv.to_owned()
+            if kind == "vgridshift" {
+                if terrio_crs.grid.ShiftGrid.apply_vertical(g, v.x, v.y, v.z, 1.0, dir) is .Some(nz) {
+                    return .Some(Vec3 { x: v.x, y: v.y, z: nz })
+                }
+            } else if terrio_crs.grid.ShiftGrid.apply_horizontal(g, v.x, v.y, dir) is .Some(p) {
+                return .Some(Vec3 { x: p.x, y: p.y, z: v.z })
+            }
+        }
+    }
+    if optional_seen { .Some(v) } else { .None }
+}
+
+/// Apply all steps of a `DatumOp`, resolving any `GridPending` steps from `grids`.
+pub fn DatumOp.apply_with_grids(
+    op: DatumOp,
+    pt: Vec3,
+    epoch: Option<f64>,
+    dir: Direction,
+    grids: Map<str, terrio_crs.grid.ShiftGrid>,
+) -> Option<Vec3> {
+    let reverse = dir is .Inverse
+    let cur = pt
+    let keep_z = op.keeps_height
+    let saved_z = pt.z
+    let n = op.steps.len()
+    for step in 0u64..n {
+        let idx = if reverse { n - 1 - step } else { step }
+        let st = op.steps[idx]
+        let next_opt = match st {
+            .GridPending { kind, grids: gl, inv } => {
+                let sdir: Direction = if inv != reverse { .Inverse } else { .Forward }
+                apply_grid_step(kind, gl, cur, sdir, grids)
+            }
+            _ => step_apply(st, cur, epoch, reverse)
+        }
+        let .Some(next) = next_opt else { return .None }
+        cur = next
+    }
+    if keep_z {
+        cur = Vec3 { x: cur.x, y: cur.y, z: saved_z }
+    }
+    .Some(cur)
+}
+
 // -----------------------------------------------------------------------------
 // Parser for `;`-separated step pipelines in `epsg.tsv`
 // -----------------------------------------------------------------------------

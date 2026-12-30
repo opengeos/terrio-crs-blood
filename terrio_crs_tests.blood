@@ -520,3 +520,284 @@ test "GeoTIFF GeoKeys decode (standard & custom) and encode round-trip" {
     let custom_crs = terrio_crs.geokeys.from_geokeys(custom_dir.view_of(), custom_dbl.view_of(), "")?
     assert Crs.equivalent(custom_crs, utm10)
 }
+
+test "Tier 4 projections (ob_tran, tmerczoned, gnom, vandg, wintri, wink1, wink2, gall, gstmerc) match terrio" {
+    let tf_rot = Transform.from_specs("EPSG:4326", "+proj=ob_tran +o_proj=longlat +o_lat_p=39.25 +o_lon_p=0 +lon_0=18 +R=6371229")?
+    let p_rot = Transform.transform_2d(tf_rot, 10.0, 50.0)?
+    assert_near(p_rot.x, -5.132644799516191, 1e-9)
+    assert_near(p_rot.y, -0.4724280878272969, 1e-9)
+    let inv_rot = Transform.from_specs("+proj=ob_tran +o_proj=longlat +o_lat_p=39.25 +o_lon_p=0 +lon_0=18 +R=6371229", "EPSG:4326")?
+    let b_rot = Transform.transform_2d(inv_rot, p_rot.x, p_rot.y)?
+    assert_near(b_rot.x, 10.0, 1e-9)
+    assert_near(b_rot.y, 50.0, 1e-9)
+
+    let tf_obm = Transform.from_specs("EPSG:4326", "+proj=ob_tran +o_proj=moll +o_lat_p=45 +o_lon_p=0 +lon_0=10 +datum=WGS84")?
+    let p_obm = Transform.transform_2d(tf_obm, 20.0, 35.0)?
+    assert_near(p_obm.x, 824008.3327110438, 1e-3)
+    assert_near(p_obm.y, -1171139.1573818617, 1e-3)
+    let inv_obm = Transform.from_specs("+proj=ob_tran +o_proj=moll +o_lat_p=45 +o_lon_p=0 +lon_0=10 +datum=WGS84", "EPSG:4326")?
+    let b_obm = Transform.transform_2d(inv_obm, p_obm.x, p_obm.y)?
+    assert_near(b_obm.x, 20.0, 1e-8)
+    assert_near(b_obm.y, 35.0, 1e-8)
+
+    let tf_tz = Transform.from_specs("EPSG:4326", "+proj=tmerczoned +width=6 +k=0.9996 +datum=WGS84")?
+    let p_tz = Transform.transform_2d(tf_tz, 15.0, 45.0)?
+    assert_near(p_tz.x, 3_000_000.0, 1e-3)
+    assert_near(p_tz.y, 4982950.400226552, 1e-3)
+    let inv_tz = Transform.from_specs("+proj=tmerczoned +width=6 +k=0.9996 +datum=WGS84", "EPSG:4326")?
+    let b_tz = Transform.transform_2d(inv_tz, p_tz.x, p_tz.y)?
+    assert_near(b_tz.x, 15.0, 1e-9)
+    assert_near(b_tz.y, 45.0, 1e-9)
+
+    let tf_gnom = Transform.from_specs("EPSG:4326", "+proj=gnom +lat_0=40 +lon_0=-96 +R=6378137")?
+    let p_gnom = Transform.transform_2d(tf_gnom, -90.0, 45.0)?
+    assert_near(p_gnom.x, 474640.446308, 1e-3)
+    assert_near(p_gnom.y, 575671.046109, 1e-3)
+    let inv_gnom = Transform.from_specs("+proj=gnom +lat_0=40 +lon_0=-96 +R=6378137", "EPSG:4326")?
+    let b_gnom = Transform.transform_2d(inv_gnom, p_gnom.x, p_gnom.y)?
+    assert_near(b_gnom.x, -90.0, 1e-9)
+    assert_near(b_gnom.y, 45.0, 1e-9)
+
+    let tf_vg = Transform.from_specs("EPSG:4326", "+proj=vandg +lon_0=0 +datum=WGS84")?
+    let p_vg = Transform.transform_2d(tf_vg, 10.0, 45.0)?
+    assert_near(p_vg.x, 1032228.4120946546, 1e-3)
+    assert_near(p_vg.y, 5366929.484022353, 1e-3)
+    let inv_vg = Transform.from_specs("+proj=vandg +lon_0=0 +datum=WGS84", "EPSG:4326")?
+    let b_vg = Transform.transform_2d(inv_vg, p_vg.x, p_vg.y)?
+    assert_near(b_vg.x, 10.0, 1e-9)
+    assert_near(b_vg.y, 45.0, 1e-9)
+
+    let tf_wt = Transform.from_specs("EPSG:4326", "+proj=wintri +lon_0=0 +datum=WGS84")?
+    let p_wt = Transform.transform_2d(tf_wt, 10.0, 45.0)?
+    assert_near(p_wt.x, 993647.9597996592, 1e-3)
+    assert_near(p_wt.y, 5011984.631751727, 1e-3)
+    let inv_wt = Transform.from_specs("+proj=wintri +lon_0=0 +datum=WGS84", "EPSG:4326")?
+    let b_wt = Transform.transform_2d(inv_wt, p_wt.x, p_wt.y)?
+    assert_near(b_wt.x, 10.0, 1e-8)
+    assert_near(b_wt.y, 45.0, 1e-8)
+
+    let tf_w1 = Transform.from_specs("EPSG:4326", "+proj=wink1 +lon_0=0 +datum=WGS84")?
+    let p_w1 = Transform.transform_2d(tf_w1, 10.0, 45.0)?
+    assert_near(p_w1.x, 950171.2880571537, 1e-3)
+    assert_near(p_w1.y, 5009377.085697311, 1e-3)
+
+    let tf_w2 = Transform.from_specs("EPSG:4326", "+proj=wink2 +lon_0=0 +datum=WGS84")?
+    let p_w2 = Transform.transform_2d(tf_w2, 10.0, 45.0)?
+    assert_near(p_w2.x, 1005163.4019166089, 1e-3)
+    assert_near(p_w2.y, 5470448.91823452, 1e-3)
+
+    let tf_gall = Transform.from_specs("EPSG:4326", "+proj=gall +lon_0=0 +datum=WGS84")?
+    let p_gall = Transform.transform_2d(tf_gall, 10.0, 45.0)?
+    assert_near(p_gall.x, 787147.6681815719, 1e-3)
+    assert_near(p_gall.y, 4510023.924036822, 1e-3)
+
+    let tf_gst = Transform.from_specs("EPSG:4326", "+proj=gstmerc +lat_0=-21.1166666666667 +lon_0=55.5333333333333 +k_0=1 +x_0=160000 +y_0=50000 +ellps=intl")?
+    let p_gst = Transform.transform_2d(tf_gst, 55.5, -21.1)?
+    assert_near(p_gst.x, 156536.49076413957, 1e-3)
+    assert_near(p_gst.y, 51844.974834482025, 1e-3)
+    let inv_gst = Transform.from_specs("+proj=gstmerc +lat_0=-21.1166666666667 +lon_0=55.5333333333333 +k_0=1 +x_0=160000 +y_0=50000 +ellps=intl", "EPSG:4326")?
+    let b_gst = Transform.transform_2d(inv_gst, p_gst.x, p_gst.y)?
+    assert_near(b_gst.x, 55.5, 1e-9)
+    assert_near(b_gst.y, -21.1, 1e-9)
+}
+
+test "ESRI (2591 CRSs) and IAU 2015 (2201 planetary CRSs) catalogs match terrio" {
+    let st = terrio_crs.extra.stats()?
+    assert st.esri_crss == 2591
+    assert st.esri_ops == 757
+    assert st.iau_crss == 2201
+
+    let tf_e1 = Transform.from_specs("EPSG:4326", "ESRI:102003")?
+    let p_e1 = Transform.transform_2d(tf_e1, -96.0, 39.0)?
+    assert_near(p_e1.x, 0.0, 1e-3)
+    assert_near(p_e1.y, 168123.8530688678, 1e-2)
+
+    let tf_e2 = Transform.from_specs("EPSG:4326", "ESRI:54030")?
+    let p_e2 = Transform.transform_2d(tf_e2, -73.9857, 40.7484)?
+    assert_near(p_e2.x, -6417060.575458389, 1e-2)
+    assert_near(p_e2.y, 4355826.058864036, 1e-2)
+
+    let tf_mars = Transform.from_specs("IAU:49900", "+proj=merc +R=3396190")?
+    let p_mars = Transform.transform_2d(tf_mars, 10.0, 20.0)?
+    assert_near(p_mars.x, 592746.9752330622, 1e-3)
+    assert_near(p_mars.y, 1210329.11396013, 1e-3)
+
+    let moon = Crs.parse("IAU_2015:30100")?
+    assert moon.is_geographic
+    assert_near(moon.ell.a, 1737400.0, 1.0)
+}
+
+priv fn push_ntv2_rec_u32(mut b: std.bytes.Bytes, key8: str, val: u32) {
+    b.push_str(key8)
+    b.push_u32_le(val)
+    b.push_u32_le(0)
+}
+
+priv fn push_ntv2_rec_str(mut b: std.bytes.Bytes, key8: str, val8: str) {
+    b.push_str(key8)
+    b.push_str(val8)
+}
+
+priv fn push_ntv2_rec_f64(mut b: std.bytes.Bytes, key8: str, val: f64) {
+    b.push_str(key8)
+    b.push_u64_le(std.f64.to_bits(val))
+}
+
+priv fn build_test_ntv2_bytes() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // 11 overview records (176 bytes): 2x2 grid covering lat [0, 3600] sec (0..1 deg), lon_east [0, 3600] sec => lon_west [-3600, 0]
+    push_ntv2_rec_u32(mut b, "NUM_OREC", 11)
+    push_ntv2_rec_u32(mut b, "NUM_SREC", 11)
+    push_ntv2_rec_u32(mut b, "NUM_FILE", 1)
+    push_ntv2_rec_str(mut b, "GS_TYPE ", "SECONDS ")
+    push_ntv2_rec_str(mut b, "VERSION ", "NTv2.0  ")
+    push_ntv2_rec_str(mut b, "SYSTEM_F", "SRC     ")
+    push_ntv2_rec_str(mut b, "SYSTEM_T", "WGS84   ")
+    push_ntv2_rec_f64(mut b, "MAJOR_F ", 6378137.0)
+    push_ntv2_rec_f64(mut b, "MINOR_F ", 6356752.314)
+    push_ntv2_rec_f64(mut b, "MAJOR_T ", 6378137.0)
+    push_ntv2_rec_f64(mut b, "MINOR_T ", 6356752.314)
+    // 11 subgrid header records (176 bytes)
+    push_ntv2_rec_str(mut b, "SUB_NAME", "TESTGRID")
+    push_ntv2_rec_str(mut b, "PARENT  ", "NONE    ")
+    push_ntv2_rec_str(mut b, "CREATED ", "20260101")
+    push_ntv2_rec_str(mut b, "UPDATED ", "20260101")
+    push_ntv2_rec_f64(mut b, "S_LAT   ", 0.0)
+    push_ntv2_rec_f64(mut b, "N_LAT   ", 3600.0)
+    push_ntv2_rec_f64(mut b, "E_LONG  ", -3600.0)
+    push_ntv2_rec_f64(mut b, "W_LONG  ", 0.0)
+    push_ntv2_rec_f64(mut b, "LAT_INC ", 3600.0)
+    push_ntv2_rec_f64(mut b, "LONG_INC", 3600.0)
+    push_ntv2_rec_u32(mut b, "GS_COUNT", 4)
+    // 4 nodes (16 bytes each: dlat_f32, dlon_west_f32, lat_acc, lon_acc)
+    // Constant shift: dlat = +3.6 arcsec (+0.001 deg), dlon_east = +7.2 arcsec (+0.002 deg => dlon_west = -7.2)
+    let dlat_bits = std.f32.to_bits(3.6f32)
+    let dlon_w_bits = std.f32.to_bits(-7.2f32)
+    for _ in 0..4 {
+        b.push_u32_le(dlat_bits)
+        b.push_u32_le(dlon_w_bits)
+        b.push_u32_le(0)
+        b.push_u32_le(0)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn push_tiff_entry(mut b: std.bytes.Bytes, tag: u16, ttype: u16, count: u32, val_or_off: u32) {
+    b.push_u16_le(tag)
+    b.push_u16_le(ttype)
+    b.push_u32_le(count)
+    b.push_u32_le(val_or_off)
+}
+
+priv fn build_test_geoid_tiff_deflate() -> Vec<u8> {
+    // 2x2 float32 vertical geoid grid covering lon [0, 1] deg, lat [0, 1] deg:
+    // Top row (lat=1): [10.0, 20.0], bottom row (lat=0): [30.0, 40.0] -> center (0.5, 0.5) = 25.0 m
+    let raw = std.bytes.Bytes.new()
+    raw.push_u32_le(std.f32.to_bits(10.0f32))
+    raw.push_u32_le(std.f32.to_bits(20.0f32))
+    raw.push_u32_le(std.f32.to_bits(30.0f32))
+    raw.push_u32_le(std.f32.to_bits(40.0f32))
+    let raw_vec = std.bytes.Bytes.into_vec(move raw)
+    let compressed = std.compress.deflate.deflate_zlib(raw_vec.view_of())
+
+    let b = std.bytes.Bytes.new()
+    // Header (8 bytes): II, 42, IFD at offset 8
+    b.push_byte('I')
+    b.push_byte('I')
+    b.push_u16_le(42)
+    b.push_u32_le(8)
+    // IFD at offset 8: 9 entries = 2 + 9*12 + 4 = 114 bytes -> data starts at 122
+    let pscale_off: u32 = 122
+    let tie_off: u32 = 122 + 24
+    let strip_off: u32 = 122 + 24 + 48
+    b.push_u16_le(9)
+    push_tiff_entry(mut b, 256, 4, 1, 2)
+    push_tiff_entry(mut b, 257, 4, 1, 2)
+    push_tiff_entry(mut b, 258, 3, 1, 32)
+    push_tiff_entry(mut b, 259, 3, 1, 8)
+    push_tiff_entry(mut b, 273, 4, 1, strip_off)
+    push_tiff_entry(mut b, 277, 3, 1, 1)
+    push_tiff_entry(mut b, 279, 4, 1, compressed.len().to_u32())
+    push_tiff_entry(mut b, 33550, 12, 3, pscale_off)
+    push_tiff_entry(mut b, 33922, 12, 6, tie_off)
+    b.push_u32_le(0)
+    // PixelScale (3 doubles): dx=1.0, dy=1.0, dz=0.0
+    b.push_u64_le(std.f64.to_bits(1.0))
+    b.push_u64_le(std.f64.to_bits(1.0))
+    b.push_u64_le(std.f64.to_bits(0.0))
+    // Tiepoint (6 doubles): (0, 0, 0) -> (lon=0.0, lat=1.0, z=0.0)
+    b.push_u64_le(std.f64.to_bits(0.0))
+    b.push_u64_le(std.f64.to_bits(0.0))
+    b.push_u64_le(std.f64.to_bits(0.0))
+    b.push_u64_le(std.f64.to_bits(0.0))
+    b.push_u64_le(std.f64.to_bits(1.0))
+    b.push_u64_le(std.f64.to_bits(0.0))
+    // Compressed strip bytes
+    b.push_bytes(compressed.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "NTv2 (.gsb) and DEFLATE GeoTIFF (.tif) shift grids via MemFs and transform_3d_with_grids" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/grids")?
+        std.sys.Fs.write("/grids/test.gsb", build_test_ntv2_bytes())?
+        std.sys.Fs.write("/grids/geoid.tif", build_test_geoid_tiff_deflate())?
+
+        let grids = terrio_crs.grid.load_dir("/grids")?
+        assert grids.contains("test.gsb")
+
+        // Verify direct NTv2 forward + Newton inverse round-trip
+        let .Some(gv) = grids.get_view("test.gsb") else { assert false; return }
+        let g = gv.to_owned()
+        let lam = terrio_crs.math.deg_to_rad(0.5)
+        let phi = terrio_crs.math.deg_to_rad(0.5)
+        let .Some(shifted) = terrio_crs.grid.ShiftGrid.apply_horizontal(g, lam, phi, .Forward) else { assert false; return }
+        assert_near(terrio_crs.math.rad_to_deg(shifted.x), 0.502, 1e-6)
+        assert_near(terrio_crs.math.rad_to_deg(shifted.y), 0.501, 1e-6)
+        let .Some(back) = terrio_crs.grid.ShiftGrid.apply_horizontal(g, shifted.x, shifted.y, .Inverse) else { assert false; return }
+        assert_near(terrio_crs.math.rad_to_deg(back.x), 0.5, 1e-6)
+        assert_near(terrio_crs.math.rad_to_deg(back.y), 0.5, 1e-6)
+
+        // Verify DEFLATE GeoTIFF vertical geoid bilinear interpolation (center = 25.0 m)
+        let geoid = terrio_crs.grid.load_grid("/grids", "geoid.tif", .Vertical)?
+        let .Some(z_fwd) = terrio_crs.grid.ShiftGrid.apply_vertical(geoid, lam, phi, 100.0, 1.0, .Forward) else { assert false; return }
+        assert_near(z_fwd, 125.0, 1e-5)
+        let .Some(z_inv) = terrio_crs.grid.ShiftGrid.apply_vertical(geoid, lam, phi, z_fwd, 1.0, .Inverse) else { assert false; return }
+        assert_near(z_inv, 100.0, 1e-5)
+
+        // Verify end-to-end Transform.transform_3d_with_grids using a grid_ops step
+        let .Some(gsteps) = terrio_crs.datum.parse_steps("hgridshift grids=test.gsb") else { assert false; return }
+        let gop = terrio_crs.datum.DatumOp {
+            name: "test-ntv2"
+            bounds: [0.0, 0.0, 1.0, 1.0]
+            accuracy: 0.01
+            offshore: false
+            ballpark: false
+            keeps_height: false
+            has_grid: true
+            steps: gsteps
+        }
+        let gops: Vec<terrio_crs.datum.DatumOp> = []
+        gops.push(move gop)
+        let wgs = Crs.from_epsg(4326)?
+        let custom_src = Crs { datum_code: 99999, grid_ops: gops, ..wgs.clone() }
+        let tf = Transform.new(custom_src, wgs)
+        let pt = Transform.transform_3d_with_grids(tf, 0.5, 0.5, 10.0, .None, grids)?
+        assert_near(pt.x, 0.502, 1e-6)
+        assert_near(pt.y, 0.501, 1e-6)
+        assert_near(pt.z, 10.0, 1e-6)
+    }
+}
+
+test "Crs.identify_epsg matches untagged PROJ and WKT CRSs to EPSG codes" {
+    let cat = terrio_crs.epsg.EpsgCatalog.load()?
+    let utm10_raw = Crs.from_proj("+proj=utm +zone=10 +datum=WGS84 +units=m")?
+    assert Crs.identify_epsg(cat, utm10_raw) == .Some(32610)
+
+    let l93_wkt = """
+    PROJCS["Untagged Lambert 93",GEOGCS["RGF93",DATUM["RGF93",SPHEROID["GRS 1980",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Lambert_Conformal_Conic_2SP"],PARAMETER["standard_parallel_1",49],PARAMETER["standard_parallel_2",44],PARAMETER["latitude_of_origin",46.5],PARAMETER["central_meridian",3],PARAMETER["false_easting",700000],PARAMETER["false_northing",6600000],UNIT["metre",1]]
+    """
+    let l93_raw = Crs.parse(l93_wkt)?
+    let .Some(id) = Crs.identify_epsg(cat, l93_raw) else { assert false; return }
+    assert id == 2154 || id == 9794
+}
