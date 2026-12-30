@@ -563,6 +563,37 @@ test "catalog op and vertical integrity: zero dropped ops and valid vertical dir
         }
     }
     assert down_count == 56
+
+    // Verify all 585 compound CRSs resolve both horizontal and vertical records
+    let comp_keys = cat.comp_lines.keys_view()
+    assert comp_keys.len() == 585
+    for id in comp_keys {
+        let .Some(comp) = terrio_crs.epsg.EpsgCatalog.lookup_compound(cat, id) else {
+            assert false
+            return
+        }
+        assert terrio_crs.epsg.EpsgCatalog.lookup_crs(cat, comp.horizontal).is_some()
+        assert terrio_crs.epsg.EpsgCatalog.lookup_vertical(cat, comp.vertical).is_some()
+    }
+
+    // Verify fast-path EPSG codes match catalog-path transforms
+    let fast_codes: Vec<(u32, f64, f64)> = [
+        (32610, -122.4194, 37.7749),
+        (3857, -122.4194, 37.7749),
+        (5070, -96.0, 39.0),
+        (2154, 2.3522, 48.8566),
+    ]
+    let wgs_fast = Crs.from_epsg(4326)?
+    let wgs_cat = Crs.from_epsg_with_catalog(cat, 4326)?
+    for item in fast_codes {
+        let (code, lon, lat) = item
+        let c_fast = Crs.from_epsg(code)?
+        let c_cat = Crs.from_epsg_with_catalog(cat, code)?
+        let pf = Transform.transform_2d(Transform.new(wgs_fast, c_fast), lon, lat)?
+        let pc = Transform.transform_2d(Transform.new(wgs_cat, c_cat), lon, lat)?
+        assert_near(pf.x, pc.x, 1e-3)
+        assert_near(pf.y, pc.y, 1e-3)
+    }
 }
 
 test "grid-only and missing-op datums fail explicitly instead of silently passing through" {
@@ -691,6 +722,19 @@ test "antimeridian area-of-use op selection, +axis= round-trips, and 4D transfor
     }
     let bad_axis = try Crs.from_proj("+proj=tmerc +lat_0=0 +lon_0=15 +datum=WGS84 +axis=xyz")
     assert bad_axis.is_err()
+
+    // north_east_axes is true for +axis=neu and false for south-first +axis=swu/+axis=seu
+    let c_neu = Crs.from_proj("+proj=tmerc +lat_0=0 +lon_0=15 +datum=WGS84 +axis=neu")?
+    let c_swu = Crs.from_proj("+proj=tmerc +lat_0=0 +lon_0=15 +datum=WGS84 +axis=swu")?
+    assert Crs.has_north_east_axis_order(c_neu)
+    assert !Crs.has_north_east_axis_order(c_swu)
+
+    // Non-finite epoch is rejected by Transform.transform_4d
+    let tf_4d_check = Transform.from_specs("EPSG:4326", "EPSG:3857")?
+    let nan_ep = try Transform.transform_4d(tf_4d_check, 0.0, 0.0, 0.0, std.f64.NAN)
+    assert nan_ep.is_err()
+    let inf_ep = try Transform.transform_4d(tf_4d_check, 0.0, 0.0, 0.0, std.f64.INFINITY)
+    assert inf_ep.is_err()
 
     // Same-datum PROJ +datum=OSGB36 vs EPSG:4277 (datum 6277) is a zero-shift no-op
     let tf_osgb_same = Transform.from_specs("+proj=longlat +datum=OSGB36", "EPSG:4277")?

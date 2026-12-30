@@ -247,6 +247,10 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
                     return 2
                 }
             }
+            if !std.f64.is_finite(ep) {
+                std.sys.Stdio.eprintln("error: --epoch must be a finite year")
+                return 2
+            }
             epoch_opt = .Some(ep)
             i += 2
         } else {

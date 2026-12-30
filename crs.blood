@@ -336,7 +336,7 @@ priv fn mk_projected(
         is_geocentric: false
         is_three_d: false
         is_dynamic: false
-        north_east_axes: swap_xy
+        north_east_axes: swap_xy && !neg_x
         axis_swap_xy: swap_xy
         axis_neg_x: neg_x
         axis_neg_y: neg_y
@@ -649,11 +649,13 @@ pub fn Crs.from_epsg_with_catalog(cat: terrio_crs.epsg.EpsgCatalog, code: u32) -
         let .Some(hr) = terrio_crs.epsg.EpsgCatalog.lookup_crs(cat, comp.horizontal) else {
             fail terrio_crs.proj.CrsError { message: "compound EPSG:$code references missing horizontal EPSG:${comp.horizontal}" }
         }
-        let vr = terrio_crs.epsg.EpsgCatalog.lookup_vertical(cat, comp.vertical)
+        let .Some(vr) = terrio_crs.epsg.EpsgCatalog.lookup_vertical(cat, comp.vertical) else {
+            fail terrio_crs.proj.CrsError { message: "compound EPSG:$code references missing vertical EPSG:${comp.vertical}" }
+        }
         let ops = terrio_crs.epsg.EpsgCatalog.resolve_ops(cat, hr.op_ids)?
         let grid_ops = terrio_crs.epsg.EpsgCatalog.resolve_ops(cat, hr.grid_ids)?
         let merged = terrio_crs.epsg.merge_compound_record(code, comp, hr)
-        return crs_from_record(move merged, move ops, move grid_ops, vr)?
+        return crs_from_record(move merged, move ops, move grid_ops, .Some(vr))?
     }
     fail terrio_crs.proj.CrsError { message: "EPSG:$code not found in embedded EPSG catalog" }
 }
@@ -1150,6 +1152,9 @@ priv fn transform_inner(
 /// Transform a 4D coordinate `(x, y, z, epoch_year)` using time-dependent Helmert rates when present.
 /// Compound CRS vertical components convert units and up/down orientation; geoid/vertical datum shifts are not applied.
 pub fn Transform.transform_4d(tf: Transform, x: f64, y: f64, z: f64, epoch: f64) -> terrio_crs.proj.Point3 fails { terrio_crs.proj.CrsError } {
+    if !std.f64.is_finite(epoch) {
+        fail terrio_crs.proj.CrsError { message: "epoch must be a finite year" }
+    }
     transform_inner(tf, x, y, z, .Some(epoch))?
 }
 

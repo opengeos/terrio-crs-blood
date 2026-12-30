@@ -326,6 +326,12 @@ priv fn lookup_from_text(text: str, code: u32) -> Option<SingleLookup> fails { t
                 break
             }
         }
+        if found_c.is_none() {
+            fail terrio_crs.proj.CrsError { message: "compound EPSG:$code references missing horizontal EPSG:${comp.horizontal}" }
+        }
+        if vert_rec.is_none() {
+            fail terrio_crs.proj.CrsError { message: "compound EPSG:$code references missing vertical EPSG:${comp.vertical}" }
+        }
     }
 
     let .Some(rec) = found_c else { return .None }
