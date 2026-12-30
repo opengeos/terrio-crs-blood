@@ -216,7 +216,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
                 "--to-projjson" => "${Crs.to_projjson(c)}\n"
                 "--to-proj" => "${Crs.to_proj4(c)}\n"
                 "--to-geokeys" => {
-                    let gk = terrio_crs.geokeys.to_geokeys(c)
+                    let gk = terrio_crs.geokeys.to_geokeys(c)?
                     let rt = terrio_crs.geokeys.from_geokeys(gk.directory.view_of(), gk.doubles.view_of(), gk.ascii)?
                     let s = "GeoKeyDirectory (${gk.directory.len()} shorts): "
                     for i in 0u64..gk.directory.len() {

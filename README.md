@@ -13,10 +13,14 @@ A minimal experimental port of [terrio-crs](https://github.com/opengeos/terrio/t
   - `lcc` (Lambert Conformal Conic, 1SP & 2SP)
   - `aea` (Albers Equal Area)
   - `stere` (Polar & Oblique Stereographic)
-- **CRS parser, minimal EPSG registry, and `Transform` API** (`crs.blood`):
-  - Built-in EPSG codes: `4326`, `4269`, `4258`, `4267`, `4230`, `4314`, `3857`, `32601..32660`, `32701..32760`, `26901..26923`, `5070`, `2154`, `3031`, `3413`, `27700`
-  - Arbitrary `+proj=...` strings (`+lat_1`, `+lat_2`, `+lat_0`, `+lon_0`, `+lat_ts`, `+k_0`, `+x_0`, `+y_0`, `+ellps`, `+datum`, `+towgs84`, `+units`, `+to_meter`, `+pm`, `+zone`, `+south`)
-- **CLI** (`main.blood`): mirrors `terrio crs <SRC> --to <DST> <X> <Y> [Z]`, with stdin batch mode, `--info`, and `--list`.
+- **CRS parser, embedded EPSG catalog, and `Transform` API** (`crs.blood`, `epsg.blood`):
+  - Full embedded EPSG catalog (`8,545` CRSs, `5,518` datum transformations, `585` compound CRSs, `309` vertical CRSs, compressed with zstd)
+  - Multi-operation area-of-use datum routing, 4D epoch transforms, semantic equality (`Crs.equivalent`), axis-order options, and densified bounds transforms (`Transform.transform_bounds`)
+  - Arbitrary `+proj=...` strings (`+lat_1`, `+lat_2`, `+lat_0`, `+lon_0`, `+lat_ts`, `+k_0`, `+x_0`, `+y_0`, `+ellps`, `+datum`, `+towgs84`, `+units`, `+to_meter`, `+to_deg`, `+pm`, `+zone`, `+south`, `+axis`)
+- **WKT1, WKT2:2019, PROJJSON v0.7, PROJ4 export, and GeoTIFF GeoKeys** (`wkt.blood`, `projjson.blood`, `geokeys.blood`):
+  - `Crs.parse` auto-detects `EPSG:<code>`, common aliases (`WGS84`, `CRS84`, `NAD83`, `ETRS89`, `NAD27`, `WEB_MERCATOR`), `+proj=...`, OGC WKT1, ISO 19162:2019 WKT2 (including `BOUNDCRS` and `COMPOUNDCRS`), and PROJJSON v0.7
+  - Exporters `Crs.to_wkt1`, `Crs.to_wkt2`, `Crs.to_projjson`, `Crs.to_proj4`, and GeoTIFF GeoKeys (`from_geokeys` / `to_geokeys` for Tags 34735/34736/34737)
+- **CLI** (`main.blood`): mirrors `terrio crs <SRC> --to <DST> [--epoch <YEAR>] [--authority-order] <X> <Y> [Z]`, with `--bounds`, stdin batch mode, `--info`, `--to-wkt1`, `--to-wkt2`, `--to-projjson`, `--to-proj`, `--to-geokeys`, `--catalog-stats`, and `--list`.
 - **Browser WebAssembly (`wasm/` + `web/`):** zero-import `wasm32-unknown-unknown --emit cdylib` module with an ES module wrapper (`web/terrio_crs.js`) and interactive demo page (`web/index.html`).
 
 ## Quick start

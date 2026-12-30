@@ -70,6 +70,99 @@ priv fn method_to_proj(name: str) -> Option<str> {
     }
 }
 
+/// Convert a PROJJSON `"unit"` value (string or `{type, conversion_factor}` object) into
+/// a multiplier to degrees (`"angle"`), metres (`"length"`), or unity (`"scale"`).
+priv fn parse_unit_cursor(u: std.json.Cursor, expected_kind: str) -> f64 fails { terrio_crs.proj.CrsError } {
+    let kind = u.kind() catch {
+        std.json.Bad { .. } => fail terrio_crs.proj.CrsError { message: "PROJJSON: invalid unit value" }
+    }
+    match kind {
+        .Str => {
+            let raw = u.as_str() catch {
+                std.json.Bad { .. } => fail terrio_crs.proj.CrsError { message: "PROJJSON: invalid unit string" }
+            }
+            let n = norm(raw)
+            match expected_kind {
+                "angle" => match n {
+                    "degree" | "deg" | "degrees" => 1.0
+                    "radian" | "rad" | "radians" => terrio_crs.math.RAD_TO_DEG
+                    "grad" | "gon" | "grade" => 0.9
+                    "arcsecond" | "arcsec" | "second" => 1.0 / 3600.0
+                    _ => fail terrio_crs.proj.CrsError { message: "PROJJSON: unsupported angular unit `$raw`" }
+                }
+                "length" => match n {
+                    "metre" | "meter" | "m" | "metres" | "meters" => 1.0
+                    "kilometre" | "kilometer" | "km" => 1000.0
+                    "foot" | "internationalfoot" | "ft" => 0.3048
+                    "ussurveyfoot" | "usft" => 1200.0 / 3937.0
+                    "yard" | "yd" => 0.9144
+                    "link" => 0.201168
+                    "nauticalmile" => 1852.0
+                    "centimetre" | "centimeter" | "cm" => 0.01
+                    "millimetre" | "millimeter" | "mm" => 0.001
+                    _ => fail terrio_crs.proj.CrsError { message: "PROJJSON: unsupported linear unit `$raw`" }
+                }
+                "scale" => match n {
+                    "unity" | "1" => 1.0
+                    "partspermillion" | "ppm" => 1e-6
+                    _ => fail terrio_crs.proj.CrsError { message: "PROJJSON: unsupported scale unit `$raw`" }
+                }
+                _ => fail terrio_crs.proj.CrsError { message: "PROJJSON: unknown expected unit kind" }
+            }
+        }
+        .Object => {
+            if (try u.opt_str("type")) is .Ok(.Some(utype)) {
+                let ok_type = match expected_kind {
+                    "angle" => utype == "AngularUnit" || utype == "Unit"
+                    "length" => utype == "LinearUnit" || utype == "Unit"
+                    "scale" => utype == "ScaleUnit" || utype == "Unit"
+                    _ => false
+                }
+                if !ok_type {
+                    fail terrio_crs.proj.CrsError {
+                        message: "PROJJSON: unit type `$utype` incompatible with $expected_kind parameter"
+                    }
+                }
+            }
+            let .Ok(.Some(cf)) = try u.opt_f64("conversion_factor") else {
+                fail terrio_crs.proj.CrsError { message: "PROJJSON: unit object missing `conversion_factor`" }
+            }
+            if !std.f64.is_finite(cf) || cf <= 0.0 {
+                fail terrio_crs.proj.CrsError { message: "PROJJSON: unit `conversion_factor` must be finite and positive" }
+            }
+            if expected_kind == "angle" {
+                if std.f64.abs(cf - terrio_crs.math.DEG_TO_RAD) < 1e-12 {
+                    1.0
+                } else {
+                    cf * terrio_crs.math.RAD_TO_DEG
+                }
+            } else {
+                cf
+            }
+        }
+        _ => fail terrio_crs.proj.CrsError { message: "PROJJSON: unit must be a string or object" }
+    }
+}
+
+priv fn read_param_unit(elem: std.json.Cursor, expected_kind: str) -> f64 fails { terrio_crs.proj.CrsError } {
+    if (try elem.opt_field("unit")) is .Ok(.Some(uc)) {
+        return parse_unit_cursor(uc, expected_kind)?
+    }
+    1.0
+}
+
+priv fn read_cs_axis_unit(cur: std.json.Cursor, expected_kind: str) -> Option<f64> fails { terrio_crs.proj.CrsError } {
+    let .Ok(.Some(cs)) = try cur.opt_field("coordinate_system") else { return .None }
+    let .Ok(.Some(axes)) = try cs.opt_field("axis") else { return .None }
+    let it = axes
+    if (try it.next_elem()).ok() is .Some(.Some(ax0)) {
+        if (try ax0.opt_field("unit")) is .Ok(.Some(uc)) {
+            return .Some(parse_unit_cursor(uc, expected_kind)?)
+        }
+    }
+    .None
+}
+
 priv fn read_ellipsoid_into(datum_cur: std.json.Cursor, mut spec: str) {
     let .Ok(.Some(ell_cur)) = try datum_cur.opt_field("ellipsoid") else { return }
     if (try ell_cur.opt_f64("semi_major_axis")) is .Ok(.Some(a)) {
@@ -84,36 +177,171 @@ priv fn read_ellipsoid_into(datum_cur: std.json.Cursor, mut spec: str) {
     }
 }
 
-priv fn parse_projjson_cursor(cur: std.json.Cursor) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError } {
-    let crs_type = (try cur.opt_str("type")).ok() ?? .None
-    let .Some(kind) = crs_type else {
-        fail terrio_crs.proj.CrsError { message: "PROJJSON missing `type` field" }
-    }
-    if kind == "BoundCRS" {
-        if (try cur.opt_field("source_crs")) is .Ok(.Some(sc)) {
-            return parse_projjson_cursor(sc)?
+priv fn read_prime_meridian_into(cur: std.json.Cursor, mut spec: str) fails { terrio_crs.proj.CrsError } {
+    let .Ok(.Some(pm_cur)) = try cur.opt_field("prime_meridian") else { return }
+    if (try pm_cur.opt_f64("longitude")) is .Ok(.Some(lon_val)) {
+        let factor = if (try pm_cur.opt_field("unit")) is .Ok(.Some(uc)) {
+            parse_unit_cursor(uc, "angle")?
+        } else {
+            1.0
         }
-        fail terrio_crs.proj.CrsError { message: "PROJJSON BoundCRS missing `source_crs`" }
+        let deg = lon_val * factor
+        if std.f64.abs(deg) > 1e-12 {
+            push_num(mut spec, "pm", deg)
+        }
     }
+}
+
+priv fn is_wgs84_target_cursor(cur: std.json.Cursor) -> bool {
     if cursor_epsg_id(cur) is .Some(code) {
-        let loaded = try terrio_crs.Crs.from_epsg(code)
-        if loaded is .Ok(c) {
-            return c
+        return code == 4326 || code == 4979 || code == 4978
+    }
+    let name = norm(((try cur.opt_str("name")).ok() ?? .None) ?? "")
+    if name.contains("wgs84") || name.contains("worldgeodeticsystem1984") {
+        return true
+    }
+    if (try cur.opt_field("datum")) is .Ok(.Some(d)) {
+        let dn = norm(((try d.opt_str("name")).ok() ?? .None) ?? "")
+        if dn.contains("wgs84") || dn.contains("worldgeodeticsystem1984") {
+            return true
         }
     }
+    false
+}
+
+priv fn parse_bound_transformation(
+    tr: std.json.Cursor,
+) -> Option<(terrio_crs.datum.Helmert, Option<[f64; 7]>)> fails { terrio_crs.proj.CrsError } {
+    let .Ok(.Some(meth)) = try tr.opt_field("method") else {
+        fail terrio_crs.proj.CrsError { message: "PROJJSON BoundCRS transformation missing `method`" }
+    }
+    let mname = ((try meth.opt_str("name")).ok() ?? .None) ?? ""
+    let mnorm = norm(mname)
+    let mcode = cursor_epsg_id(meth)
+    let is_geocentric_trans = mcode == .Some(9603) || mcode == .Some(1031) || mnorm.contains("geocentrictranslations")
+    let is_pos_vec = mcode == .Some(9606) || mcode == .Some(1033) || mnorm.contains("positionvector")
+    let is_coord_frame = mcode == .Some(9607) || mcode == .Some(1032) || mnorm.contains("coordinateframe")
+    if !is_geocentric_trans && !is_pos_vec && !is_coord_frame {
+        fail terrio_crs.proj.CrsError {
+            message: "PROJJSON BoundCRS: unsupported transformation method `$mname`"
+        }
+    }
+    let dx = 0.0
+    let dy = 0.0
+    let dz = 0.0
+    let rx = 0.0
+    let ry = 0.0
+    let rz = 0.0
+    let ds = 0.0
+    if (try tr.opt_field("parameters")) is .Ok(.Some(params_arr)) {
+        let it = params_arr
+        while (try it.next_elem()).ok() is .Some(.Some(elem)) {
+            let pn = norm(((try elem.opt_str("name")).ok() ?? .None) ?? "")
+            let .Ok(.Some(val)) = try elem.opt_f64("value") else { continue }
+            match pn {
+                "xaxistranslation" => { dx = val * read_param_unit(elem, "length")? }
+                "yaxistranslation" => { dy = val * read_param_unit(elem, "length")? }
+                "zaxistranslation" => { dz = val * read_param_unit(elem, "length")? }
+                "xaxisrotation" => {
+                    let f = if (try elem.opt_field("unit")) is .Ok(.Some(uc)) {
+                        parse_unit_cursor(uc, "angle")? * 3600.0
+                    } else {
+                        1.0
+                    }
+                    rx = val * f
+                }
+                "yaxisrotation" => {
+                    let f = if (try elem.opt_field("unit")) is .Ok(.Some(uc)) {
+                        parse_unit_cursor(uc, "angle")? * 3600.0
+                    } else {
+                        1.0
+                    }
+                    ry = val * f
+                }
+                "zaxisrotation" => {
+                    let f = if (try elem.opt_field("unit")) is .Ok(.Some(uc)) {
+                        parse_unit_cursor(uc, "angle")? * 3600.0
+                    } else {
+                        1.0
+                    }
+                    rz = val * f
+                }
+                "scaledifference" => {
+                    let f = if (try elem.opt_field("unit")) is .Ok(.Some(uc)) {
+                        parse_unit_cursor(uc, "scale")? * 1e6
+                    } else {
+                        1.0
+                    }
+                    ds = val * f
+                }
+                _ => ()
+            }
+        }
+    }
+    if dx == 0.0 && dy == 0.0 && dz == 0.0 && rx == 0.0 && ry == 0.0 && rz == 0.0 && ds == 0.0 {
+        return .None
+    }
+    let conv = if is_coord_frame {
+        terrio_crs.datum.RotationConvention.CoordinateFrame
+    } else {
+        terrio_crs.datum.RotationConvention.PositionVector
+    }
+    let h = terrio_crs.datum.Helmert.from_params(
+        terrio_crs.datum.Vec3 { x: dx, y: dy, z: dz },
+        terrio_crs.datum.Vec3 { x: rx, y: ry, z: rz },
+        ds,
+        conv,
+        .Approximate,
+        terrio_crs.datum.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    )
+    let tw: Option<[f64; 7]> = if is_coord_frame {
+        .Some([dx, dy, dz, -rx, -ry, -rz, ds])
+    } else {
+        .Some([dx, dy, dz, rx, ry, rz, ds])
+    }
+    .Some((h, tw))
+}
+
+priv fn has_explicit_projjson_def(cur: std.json.Cursor, kind: str) -> bool {
+    match kind {
+        "ProjectedCRS" => (try cur.opt_field("conversion")) is .Ok(.Some(_))
+        "GeographicCRS" | "GeodeticCRS" =>
+            ((try cur.opt_field("datum")) is .Ok(.Some(_)))
+                || ((try cur.opt_field("datum_ensemble")) is .Ok(.Some(_)))
+        _ => false
+    }
+}
+
+priv fn parse_projjson_explicit(cur: std.json.Cursor, kind: str, depth: u64) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError } {
     let name = ((try cur.opt_str("name")).ok() ?? .None) ?? ""
     match kind {
         "GeographicCRS" | "GeodeticCRS" => {
-            let spec = "+proj=longlat"
+            let is_cartesian = if (try cur.opt_field("coordinate_system")) is .Ok(.Some(cs)) {
+                ((try cs.opt_str("subtype")).ok() ?? .None) == .Some("Cartesian")
+            } else {
+                false
+            }
+            let spec = if is_cartesian { "+proj=geocent" } else { "+proj=longlat" }
             if (try cur.opt_field("datum")) is .Ok(.Some(d)) {
                 read_ellipsoid_into(d, mut spec)
+                read_prime_meridian_into(d, mut spec)?
             } else if (try cur.opt_field("datum_ensemble")) is .Ok(.Some(d)) {
                 read_ellipsoid_into(d, mut spec)
             }
+            read_prime_meridian_into(cur, mut spec)?
+            if is_cartesian {
+                if read_cs_axis_unit(cur, "length")? is .Some(tm) && std.f64.abs(tm - 1.0) > 1e-12 {
+                    push_num(mut spec, "to_meter", tm)
+                }
+            } else if read_cs_axis_unit(cur, "angle")? is .Some(td) && std.f64.abs(td - 1.0) > 1e-12 {
+                push_num(mut spec, "to_deg", td)
+            }
             let base = terrio_crs.Crs.from_proj(spec)?
+            let epsg = cursor_epsg_id(cur)
             terrio_crs.Crs {
                 name: if name.is_empty() { base.name } else { name }
-                epsg: cursor_epsg_id(cur)
+                epsg
+                north_east_axes: !is_cartesian && epsg.is_some()
                 ..base
             }
         }
@@ -135,9 +363,11 @@ priv fn parse_projjson_cursor(cur: std.json.Cursor) -> terrio_crs.Crs fails { te
             } else if (try cur.opt_field("base_crs")) is .Ok(.Some(bc)) {
                 if (try bc.opt_field("datum")) is .Ok(.Some(d)) {
                     read_ellipsoid_into(d, mut spec)
+                    read_prime_meridian_into(d, mut spec)?
                 } else if (try bc.opt_field("datum_ensemble")) is .Ok(.Some(d)) {
                     read_ellipsoid_into(d, mut spec)
                 }
+                read_prime_meridian_into(bc, mut spec)?
             }
             if mnorm == "hotineobliquemercatorvariantb" {
                 spec.push(" +no_uoff")
@@ -149,32 +379,46 @@ priv fn parse_projjson_cursor(cur: std.json.Cursor) -> terrio_crs.Crs fails { te
                     let .Ok(.Some(val)) = try elem.opt_f64("value") else { continue }
                     match pn {
                         "latitudeofnaturalorigin" | "latitudeoffalseorigin" | "latitudeofprojectioncentre" | "latitudeoforigin" =>
-                            push_num(mut spec, "lat_0", val)
+                            push_num(mut spec, "lat_0", val * read_param_unit(elem, "angle")?)
                         "longitudeofnaturalorigin" | "longitudeoffalseorigin" | "longitudeoforigin" | "centralmeridian" =>
-                            push_num(mut spec, "lon_0", val)
+                            push_num(mut spec, "lon_0", val * read_param_unit(elem, "angle")?)
                         "longitudeofprojectioncentre" =>
-                            push_num(mut spec, "lonc", val)
-                        "latitudeof1ststandardparallel" | "standardparallel1" => {
-                            push_num(mut spec, "lat_1", val)
+                            push_num(mut spec, "lonc", val * read_param_unit(elem, "angle")?)
+                        "latitudeof1ststandardparallel" | "standardparallel1" | "latitudeofstandardparallel" => {
+                            let deg = val * read_param_unit(elem, "angle")?
+                            push_num(mut spec, "lat_1", deg)
                             if pname == "merc" || pname == "stere" || pname == "eqc" || pname == "cea" {
-                                push_num(mut spec, "lat_ts", val)
+                                push_num(mut spec, "lat_ts", deg)
                             }
                         }
                         "latitudeof2ndstandardparallel" | "standardparallel2" =>
-                            push_num(mut spec, "lat_2", val)
+                            push_num(mut spec, "lat_2", val * read_param_unit(elem, "angle")?)
                         "scalefactoratnaturalorigin" | "scalefactoroninitialline" =>
-                            push_num(mut spec, "k_0", val)
+                            push_num(mut spec, "k_0", val * read_param_unit(elem, "scale")?)
                         "falseeasting" | "eastingatfalseorigin" | "eastingatprojectioncentre" =>
-                            push_num(mut spec, "x_0", val)
+                            push_num(mut spec, "x_0", val * read_param_unit(elem, "length")?)
                         "falsenorthing" | "northingatfalseorigin" | "northingatprojectioncentre" =>
-                            push_num(mut spec, "y_0", val)
+                            push_num(mut spec, "y_0", val * read_param_unit(elem, "length")?)
                         "azimuthofinitialline" =>
-                            push_num(mut spec, "alpha", val)
+                            push_num(mut spec, "alpha", val * read_param_unit(elem, "angle")?)
                         "anglefromrectifiedtoskewgrid" =>
-                            push_num(mut spec, "gamma", val)
+                            push_num(mut spec, "gamma", val * read_param_unit(elem, "angle")?)
+                        "satelliteheight" =>
+                            push_num(mut spec, "h", val * read_param_unit(elem, "length")?)
+                        "longitudeof1stpoint" =>
+                            push_num(mut spec, "lon_1", val * read_param_unit(elem, "angle")?)
+                        "latitudeof1stpoint" =>
+                            push_num(mut spec, "lat_1", val * read_param_unit(elem, "angle")?)
+                        "longitudeof2ndpoint" =>
+                            push_num(mut spec, "lon_2", val * read_param_unit(elem, "angle")?)
+                        "latitudeof2ndpoint" =>
+                            push_num(mut spec, "lat_2", val * read_param_unit(elem, "angle")?)
                         _ => ()
                     }
                 }
+            }
+            if read_cs_axis_unit(cur, "length")? is .Some(tm) && std.f64.abs(tm - 1.0) > 1e-12 {
+                push_num(mut spec, "to_meter", tm)
             }
             let base = terrio_crs.Crs.from_proj(spec)?
             terrio_crs.Crs {
@@ -191,10 +435,45 @@ priv fn parse_projjson_cursor(cur: std.json.Cursor) -> terrio_crs.Crs fails { te
             let .Ok(.Some(first_c)) = try it.next_elem() else {
                 fail terrio_crs.proj.CrsError { message: "PROJJSON CompoundCRS has empty components" }
             }
-            let base = parse_projjson_cursor(first_c)?
+            let base = parse_projjson_cursor(first_c, depth + 1)?
+            let vert: Option<terrio_crs.VerticalSpec> = if (try it.next_elem()).ok() is .Some(.Some(second_c)) {
+                let vtype = ((try second_c.opt_str("type")).ok() ?? .None) ?? ""
+                if vtype == "VerticalCRS" {
+                    let vname = ((try second_c.opt_str("name")).ok() ?? .None) ?? ""
+                    let vcode = cursor_epsg_id(second_c) ?? 0
+                    let vunit = read_cs_axis_unit(second_c, "length")? ?? 1.0
+                    let down = if (try second_c.opt_field("coordinate_system")) is .Ok(.Some(vcs)) {
+                        if (try vcs.opt_field("axis")) is .Ok(.Some(vaxes)) {
+                            let vit = vaxes
+                            if (try vit.next_elem()).ok() is .Some(.Some(vax)) {
+                                let dir = std.text.ascii_lower_str(((try vax.opt_str("direction")).ok() ?? .None) ?? "")
+                                if dir == "down" {
+                                    true
+                                } else if dir == "up" {
+                                    false
+                                } else {
+                                    std.text.ascii_lower_str(vname).contains("depth")
+                                }
+                            } else {
+                                std.text.ascii_lower_str(vname).contains("depth")
+                            }
+                        } else {
+                            std.text.ascii_lower_str(vname).contains("depth")
+                        }
+                    } else {
+                        std.text.ascii_lower_str(vname).contains("depth")
+                    }
+                    .Some(terrio_crs.VerticalSpec { code: vcode, name: vname, datum: 0, to_meter: vunit, down })
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
             terrio_crs.Crs {
                 name: if name.is_empty() { base.name } else { name }
                 epsg: cursor_epsg_id(cur)
+                vertical: vert
                 ..base
             }
         }
@@ -202,11 +481,69 @@ priv fn parse_projjson_cursor(cur: std.json.Cursor) -> terrio_crs.Crs fails { te
     }
 }
 
+priv fn parse_projjson_cursor(cur: std.json.Cursor, depth: u64) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError } {
+    if depth > 64 {
+        fail terrio_crs.proj.CrsError { message: "PROJJSON: maximum nesting depth exceeded" }
+    }
+    let crs_type = (try cur.opt_str("type")).ok() ?? .None
+    let .Some(kind) = crs_type else {
+        fail terrio_crs.proj.CrsError { message: "PROJJSON missing `type` field" }
+    }
+    if kind == "BoundCRS" {
+        let .Ok(.Some(sc)) = try cur.opt_field("source_crs") else {
+            fail terrio_crs.proj.CrsError { message: "PROJJSON BoundCRS missing `source_crs`" }
+        }
+        if (try cur.opt_field("target_crs")) is .Ok(.Some(tc)) {
+            if !is_wgs84_target_cursor(tc) {
+                fail terrio_crs.proj.CrsError { message: "PROJJSON BoundCRS only supports WGS 84 as `target_crs`" }
+            }
+        }
+        let base = parse_projjson_cursor(sc, depth + 1)?
+        let .Ok(.Some(tr)) = try cur.opt_field("transformation") else {
+            fail terrio_crs.proj.CrsError { message: "PROJJSON BoundCRS missing `transformation`" }
+        }
+        if parse_bound_transformation(tr)? is .Some((h, tw)) {
+            let op = terrio_crs.datum.DatumOp.from_towgs84(base.ell, h)
+            let new_params = terrio_crs.ProjParams { towgs84: tw, ..base.params }
+            return terrio_crs.Crs {
+                datum_code: 0
+                ops: [op]
+                grid_ops: []
+                params: new_params
+                ..base
+            }
+        }
+        return base
+    }
+    if cursor_epsg_id(cur) is .Some(code) {
+        if (try terrio_crs.Crs.from_epsg(code)) is .Ok(cat_crs) {
+            if !has_explicit_projjson_def(cur, kind) && kind != "CompoundCRS" {
+                return cat_crs
+            }
+            let parsed = parse_projjson_explicit(cur, kind, depth)?
+            if terrio_crs.Crs.params_compatible(parsed, cat_crs) {
+                let vert_ok = match (parsed.vertical, cat_crs.vertical) {
+                    (.Some(v1), .Some(v2)) =>
+                        v1.down == v2.down && std.f64.abs(v1.to_meter - v2.to_meter) < 1e-9
+                    (.None, .None) => true
+                    _ => false
+                }
+                if vert_ok {
+                    return cat_crs
+                }
+            }
+            // Explicit PROJJSON parameters differ from the catalog entry: honor explicit parameters.
+            return terrio_crs.Crs { epsg: .None, ..parsed }
+        }
+    }
+    parse_projjson_explicit(cur, kind, depth)?
+}
+
 /// Parse a PROJJSON string into a `terrio_crs.Crs`.
 pub fn parse_projjson(text: str) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError } {
     let bytes = std.bytes.of_str(text)
     let cur = std.json.Cursor.new(bytes.view_of())
-    parse_projjson_cursor(cur)?
+    parse_projjson_cursor(cur, 0)?
 }
 
 priv fn json_str(s: str) -> str {
@@ -217,6 +554,136 @@ priv fn fmt_jnum(v: f64) -> str {
     let s = ""
     std.text.push_f64_trimmed(mut s, v, 15)
     s
+}
+
+priv fn push_pj_param(mut out: str, first: bool, name: str, val: f64, unit_json: str) -> bool {
+    if !first {
+        out.push(",")
+    }
+    let jn = json_str(name)
+    let vs = fmt_jnum(val)
+    out.push("{\"name\":$jn,\"value\":$vs,\"unit\":$unit_json}")
+    false
+}
+
+priv fn projjson_params(c: terrio_crs.Crs, method: str) -> str {
+    let out = ""
+    let first = true
+    let p = c.params
+    let lon0 = terrio_crs.math.rad_to_deg(c.lam0)
+    let (ex0, ey0) = if (method == "krovak" || method == "mod_krovak") && !p.czech {
+        (-c.x0, -c.y0)
+    } else {
+        (c.x0, c.y0)
+    }
+    let deg = "\"degree\""
+    let metre = "\"metre\""
+    let unity = "\"unity\""
+    match method {
+        "tmerc" | "sterea" | "somerc" | "krovak" | "mod_krovak" => {
+            first = push_pj_param(mut out, first, "Latitude of natural origin", p.lat_0, deg)
+            first = push_pj_param(mut out, first, "Longitude of natural origin", lon0, deg)
+            first = push_pj_param(mut out, first, "Scale factor at natural origin", p.k_0, unity)
+        }
+        "merc" => {
+            if p.lat_ts is .Some(ts) {
+                first = push_pj_param(mut out, first, "Latitude of 1st standard parallel", ts, deg)
+                first = push_pj_param(mut out, first, "Longitude of natural origin", lon0, deg)
+            } else {
+                first = push_pj_param(mut out, first, "Latitude of natural origin", p.lat_0, deg)
+                first = push_pj_param(mut out, first, "Longitude of natural origin", lon0, deg)
+                first = push_pj_param(mut out, first, "Scale factor at natural origin", p.k_0, unity)
+            }
+        }
+        "lcc" => {
+            first = push_pj_param(mut out, first, "Latitude of false origin", p.lat_0, deg)
+            first = push_pj_param(mut out, first, "Longitude of false origin", lon0, deg)
+            if p.lat_1 is .Some(l1) { first = push_pj_param(mut out, first, "Latitude of 1st standard parallel", l1, deg) }
+            if p.lat_2 is .Some(l2) { first = push_pj_param(mut out, first, "Latitude of 2nd standard parallel", l2, deg) }
+            if std.f64.abs(p.k_0 - 1.0) > 1e-12 {
+                first = push_pj_param(mut out, first, "Scale factor at natural origin", p.k_0, unity)
+            }
+        }
+        "aea" | "eqdc" => {
+            first = push_pj_param(mut out, first, "Latitude of false origin", p.lat_0, deg)
+            first = push_pj_param(mut out, first, "Longitude of false origin", lon0, deg)
+            if p.lat_1 is .Some(l1) { first = push_pj_param(mut out, first, "Latitude of 1st standard parallel", l1, deg) }
+            if p.lat_2 is .Some(l2) { first = push_pj_param(mut out, first, "Latitude of 2nd standard parallel", l2, deg) }
+        }
+        "stere" => {
+            first = push_pj_param(mut out, first, "Latitude of natural origin", p.lat_0, deg)
+            first = push_pj_param(mut out, first, "Longitude of natural origin", lon0, deg)
+            if p.lat_ts is .Some(ts) {
+                first = push_pj_param(mut out, first, "Latitude of standard parallel", ts, deg)
+            } else {
+                first = push_pj_param(mut out, first, "Scale factor at natural origin", p.k_0, unity)
+            }
+        }
+        "laea" | "cass" | "poly" | "aeqd" => {
+            first = push_pj_param(mut out, first, "Latitude of natural origin", p.lat_0, deg)
+            first = push_pj_param(mut out, first, "Longitude of natural origin", lon0, deg)
+        }
+        "ortho" => {
+            first = push_pj_param(mut out, first, "Latitude of natural origin", p.lat_0, deg)
+            first = push_pj_param(mut out, first, "Longitude of natural origin", lon0, deg)
+            if p.alpha is .Some(al) { first = push_pj_param(mut out, first, "Azimuth of initial line", al, deg) }
+            if std.f64.abs(p.k_0 - 1.0) > 1e-12 {
+                first = push_pj_param(mut out, first, "Scale factor at natural origin", p.k_0, unity)
+            }
+        }
+        "eqc" => {
+            if p.lat_ts is .Some(ts) { first = push_pj_param(mut out, first, "Latitude of 1st standard parallel", ts, deg) }
+            first = push_pj_param(mut out, first, "Latitude of natural origin", p.lat_0, deg)
+            first = push_pj_param(mut out, first, "Longitude of natural origin", lon0, deg)
+        }
+        "cea" => {
+            if p.lat_ts is .Some(ts) {
+                first = push_pj_param(mut out, first, "Latitude of 1st standard parallel", ts, deg)
+            } else if std.f64.abs(p.k_0 - 1.0) > 1e-12 {
+                first = push_pj_param(mut out, first, "Scale factor at natural origin", p.k_0, unity)
+            }
+            first = push_pj_param(mut out, first, "Longitude of natural origin", lon0, deg)
+        }
+        "bonne" => {
+            if p.lat_1 is .Some(l1) { first = push_pj_param(mut out, first, "Latitude of 1st standard parallel", l1, deg) }
+            first = push_pj_param(mut out, first, "Longitude of natural origin", lon0, deg)
+        }
+        "omerc" => {
+            first = push_pj_param(mut out, first, "Latitude of projection centre", p.lat_0, deg)
+            if p.lonc is .Some(lc) { first = push_pj_param(mut out, first, "Longitude of projection centre", lc, deg) }
+            if p.alpha is .Some(al) { first = push_pj_param(mut out, first, "Azimuth of initial line", al, deg) }
+            if p.gamma is .Some(ga) { first = push_pj_param(mut out, first, "Angle from Rectified to Skew Grid", ga, deg) }
+            if p.lon_1 is .Some(l1) { first = push_pj_param(mut out, first, "Longitude of 1st point", l1, deg) }
+            if p.lat_1 is .Some(p1) { first = push_pj_param(mut out, first, "Latitude of 1st point", p1, deg) }
+            if p.lon_2 is .Some(l2) { first = push_pj_param(mut out, first, "Longitude of 2nd point", l2, deg) }
+            if p.lat_2 is .Some(p2) { first = push_pj_param(mut out, first, "Latitude of 2nd point", p2, deg) }
+            first = push_pj_param(mut out, first, "Scale factor on initial line", p.k_0, unity)
+        }
+        "geos" => {
+            first = push_pj_param(mut out, first, "Longitude of natural origin", lon0, deg)
+            if p.h is .Some(hv) { first = push_pj_param(mut out, first, "Satellite height", hv, metre) }
+        }
+        _ => {
+            first = push_pj_param(mut out, first, "Longitude of natural origin", lon0, deg)
+        }
+    }
+    first = push_pj_param(mut out, first, "False easting", ex0, metre)
+    let _ = push_pj_param(mut out, first, "False northing", ey0, metre)
+    out
+}
+
+priv fn linear_unit_json(to_meter: f64) -> str {
+    if std.f64.abs(to_meter - 1.0) < 1e-12 {
+        "\"metre\""
+    } else if std.f64.abs(to_meter - 0.3048) < 1e-9 {
+        "{\"type\":\"LinearUnit\",\"name\":\"foot\",\"conversion_factor\":0.3048}"
+    } else if std.f64.abs(to_meter - 1200.0 / 3937.0) < 1e-9 {
+        let tm = fmt_jnum(to_meter)
+        "{\"type\":\"LinearUnit\",\"name\":\"US survey foot\",\"conversion_factor\":$tm}"
+    } else {
+        let tm = fmt_jnum(to_meter)
+        "{\"type\":\"LinearUnit\",\"name\":\"custom\",\"conversion_factor\":$tm}"
+    }
 }
 
 /// Export a `Crs` as a PROJJSON v0.7 string.
@@ -230,26 +697,44 @@ pub fn to_projjson(c: terrio_crs.Crs) -> str {
         let rf = fmt_jnum(1.0 / (1.0 - std.f64.sqrt(c.ell.one_es)))
         "{\"name\":\"ellipsoid\",\"semi_major_axis\":$a,\"inverse_flattening\":$rf}"
     }
+    let pm_json = if std.f64.abs(c.pm_rad) > 1e-12 {
+        let pm_deg = fmt_jnum(terrio_crs.math.rad_to_deg(c.pm_rad))
+        ",\"prime_meridian\":{\"name\":\"custom\",\"longitude\":$pm_deg}"
+    } else {
+        ""
+    }
     let id_json = if c.epsg is .Some(code) {
         ",\"id\":{\"authority\":\"EPSG\",\"code\":$code}"
     } else {
         ""
     }
     if c.is_geographic {
-        return "{$schema,\"type\":\"GeographicCRS\",\"name\":$jname,\"datum\":{\"type\":\"GeodeticReferenceFrame\",\"name\":$jname,\"ellipsoid\":$ell_json},\"coordinate_system\":{\"subtype\":\"ellipsoidal\",\"axis\":[{\"name\":\"Geodetic latitude\",\"abbreviation\":\"Lat\",\"direction\":\"north\",\"unit\":\"degree\"},{\"name\":\"Geodetic longitude\",\"abbreviation\":\"Lon\",\"direction\":\"east\",\"unit\":\"degree\"}]}$id_json}"
+        let ang_json = if std.f64.abs(c.to_deg - 1.0) > 1e-12 {
+            let cf = fmt_jnum(c.to_deg * terrio_crs.math.DEG_TO_RAD)
+            "{\"type\":\"AngularUnit\",\"name\":\"custom\",\"conversion_factor\":$cf}"
+        } else {
+            "\"degree\""
+        }
+        return "{$schema,\"type\":\"GeographicCRS\",\"name\":$jname,\"datum\":{\"type\":\"GeodeticReferenceFrame\",\"name\":$jname,\"ellipsoid\":$ell_json}$pm_json,\"coordinate_system\":{\"subtype\":\"ellipsoidal\",\"axis\":[{\"name\":\"Geodetic latitude\",\"abbreviation\":\"Lat\",\"direction\":\"north\",\"unit\":$ang_json},{\"name\":\"Geodetic longitude\",\"abbreviation\":\"Lon\",\"direction\":\"east\",\"unit\":$ang_json}]}$id_json}"
     }
     if c.is_geocentric {
-        return "{$schema,\"type\":\"GeodeticCRS\",\"name\":$jname,\"datum\":{\"type\":\"GeodeticReferenceFrame\",\"name\":$jname,\"ellipsoid\":$ell_json},\"coordinate_system\":{\"subtype\":\"Cartesian\",\"axis\":[{\"name\":\"Geocentric X\",\"abbreviation\":\"X\",\"direction\":\"geocentricX\",\"unit\":\"metre\"},{\"name\":\"Geocentric Y\",\"abbreviation\":\"Y\",\"direction\":\"geocentricY\",\"unit\":\"metre\"},{\"name\":\"Geocentric Z\",\"abbreviation\":\"Z\",\"direction\":\"geocentricZ\",\"unit\":\"metre\"}]}$id_json}"
+        let ujson = linear_unit_json(c.to_meter)
+        return "{$schema,\"type\":\"GeodeticCRS\",\"name\":$jname,\"datum\":{\"type\":\"GeodeticReferenceFrame\",\"name\":$jname,\"ellipsoid\":$ell_json}$pm_json,\"coordinate_system\":{\"subtype\":\"Cartesian\",\"axis\":[{\"name\":\"Geocentric X\",\"abbreviation\":\"X\",\"direction\":\"geocentricX\",\"unit\":$ujson},{\"name\":\"Geocentric Y\",\"abbreviation\":\"Y\",\"direction\":\"geocentricY\",\"unit\":$ujson},{\"name\":\"Geocentric Z\",\"abbreviation\":\"Z\",\"direction\":\"geocentricZ\",\"unit\":$ujson}]}$id_json}"
     }
-    let method = json_str(terrio_crs.proj.Projection.method_name(c.proj))
-    let lon0 = fmt_jnum(terrio_crs.math.rad_to_deg(c.lam0))
-    let x0 = fmt_jnum(c.x0)
-    let y0 = fmt_jnum(c.y0)
-    let unit_json = if std.f64.abs(c.to_meter - 1.0) < 1e-12 {
-        "\"metre\""
+    let mshort = terrio_crs.proj.Projection.method_name(c.proj)
+    let method = json_str(terrio_crs.wkt.ogc_method_name(mshort, c.params))
+    let params = projjson_params(c, mshort)
+    let unit_json = linear_unit_json(c.to_meter)
+    let proj_id = if c.vertical.is_some() { "" } else { id_json }
+    let proj_json = "{$schema,\"type\":\"ProjectedCRS\",\"name\":$jname,\"base_crs\":{\"type\":\"GeographicCRS\",\"name\":$jname,\"datum\":{\"type\":\"GeodeticReferenceFrame\",\"name\":$jname,\"ellipsoid\":$ell_json}$pm_json,\"coordinate_system\":{\"subtype\":\"ellipsoidal\",\"axis\":[{\"name\":\"Geodetic latitude\",\"abbreviation\":\"Lat\",\"direction\":\"north\",\"unit\":\"degree\"},{\"name\":\"Geodetic longitude\",\"abbreviation\":\"Lon\",\"direction\":\"east\",\"unit\":\"degree\"}]}},\"conversion\":{\"name\":$jname,\"method\":{\"name\":$method},\"parameters\":[$params]},\"coordinate_system\":{\"subtype\":\"Cartesian\",\"axis\":[{\"name\":\"Easting\",\"abbreviation\":\"E\",\"direction\":\"east\",\"unit\":$unit_json},{\"name\":\"Northing\",\"abbreviation\":\"N\",\"direction\":\"north\",\"unit\":$unit_json}]}$proj_id}"
+    if c.vertical is .Some(v) {
+        let vname = json_str(v.name)
+        let vdir = if v.down { "\"down\"" } else { "\"up\"" }
+        let vunit = linear_unit_json(v.to_meter)
+        let vid = if v.code != 0 { ",\"id\":{\"authority\":\"EPSG\",\"code\":${v.code}}" } else { "" }
+        let vert_json = "{\"type\":\"VerticalCRS\",\"name\":$vname,\"datum\":{\"type\":\"VerticalReferenceFrame\",\"name\":$vname},\"coordinate_system\":{\"subtype\":\"vertical\",\"axis\":[{\"name\":\"Gravity-related height\",\"abbreviation\":\"H\",\"direction\":$vdir,\"unit\":$vunit}]}$vid}"
+        "{$schema,\"type\":\"CompoundCRS\",\"name\":$jname,\"components\":[$proj_json,$vert_json]$id_json}"
     } else {
-        let tm = fmt_jnum(c.to_meter)
-        "{\"type\":\"LinearUnit\",\"name\":\"custom\",\"conversion_factor\":$tm}"
+        proj_json
     }
-    "{$schema,\"type\":\"ProjectedCRS\",\"name\":$jname,\"base_crs\":{\"name\":$jname,\"datum\":{\"type\":\"GeodeticReferenceFrame\",\"name\":$jname,\"ellipsoid\":$ell_json}},\"conversion\":{\"name\":$jname,\"method\":{\"name\":$method},\"parameters\":[{\"name\":\"Longitude of natural origin\",\"value\":$lon0,\"unit\":\"degree\"},{\"name\":\"False easting\",\"value\":$x0,\"unit\":$unit_json},{\"name\":\"False northing\",\"value\":$y0,\"unit\":$unit_json}]},\"coordinate_system\":{\"subtype\":\"Cartesian\",\"axis\":[{\"name\":\"Easting\",\"abbreviation\":\"E\",\"direction\":\"east\",\"unit\":$unit_json},{\"name\":\"Northing\",\"abbreviation\":\"N\",\"direction\":\"north\",\"unit\":$unit_json}]}$id_json}"
 }

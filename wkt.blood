@@ -250,7 +250,89 @@ priv fn push_param(mut spec: str, key: str, v: f64) {
     std.text.push_f64_trimmed(mut spec, v, 15)
 }
 
-priv fn collect_geog_proj_bits(geog: WktNode, mut spec: str) {
+priv fn read_unit_factor(u: WktNode) -> f64 fails { terrio_crs.proj.CrsError } {
+    let .Some(f) = arg_f64(u, 1) else {
+        fail terrio_crs.proj.CrsError { message: "WKT: ${u.keyword} missing numeric conversion factor" }
+    }
+    if !std.f64.is_finite(f) || f <= 0.0 {
+        fail terrio_crs.proj.CrsError { message: "WKT: ${u.keyword} conversion factor must be finite and positive" }
+    }
+    f
+}
+
+priv fn rad_factor_to_deg(rad_per_unit: f64) -> f64 {
+    if std.f64.abs(rad_per_unit - terrio_crs.math.DEG_TO_RAD) < 1e-12 {
+        1.0
+    } else {
+        rad_per_unit * terrio_crs.math.RAD_TO_DEG
+    }
+}
+
+/// Read an explicit angular unit child (`ANGLEUNIT` or `UNIT`) and return degrees per unit.
+priv fn wkt_angle_factor_deg(node: WktNode) -> Option<f64> fails { terrio_crs.proj.CrsError } {
+    for a in node.args {
+        if a is .Node(ch) {
+            if ch.keyword == "ANGLEUNIT" || ch.keyword == "UNIT" {
+                let rad_per_unit = read_unit_factor(ch)?
+                return .Some(rad_factor_to_deg(rad_per_unit))
+            }
+            if ch.keyword == "LENGTHUNIT" || ch.keyword == "SCALEUNIT" {
+                fail terrio_crs.proj.CrsError { message: "WKT: unexpected ${ch.keyword} on angular parameter" }
+            }
+        }
+    }
+    .None
+}
+
+/// Read an explicit linear unit child (`LENGTHUNIT` or `UNIT`) and return metres per unit.
+priv fn wkt_length_factor_m(node: WktNode) -> Option<f64> fails { terrio_crs.proj.CrsError } {
+    for a in node.args {
+        if a is .Node(ch) {
+            if ch.keyword == "LENGTHUNIT" || ch.keyword == "UNIT" {
+                return .Some(read_unit_factor(ch)?)
+            }
+            if ch.keyword == "ANGLEUNIT" || ch.keyword == "SCALEUNIT" {
+                fail terrio_crs.proj.CrsError { message: "WKT: unexpected ${ch.keyword} on linear parameter" }
+            }
+        }
+    }
+    .None
+}
+
+/// Read an explicit scale unit child (`SCALEUNIT` or `UNIT`) and return scale multiplier.
+priv fn wkt_scale_factor(node: WktNode) -> Option<f64> fails { terrio_crs.proj.CrsError } {
+    for a in node.args {
+        if a is .Node(ch) {
+            if ch.keyword == "SCALEUNIT" || ch.keyword == "UNIT" {
+                return .Some(read_unit_factor(ch)?)
+            }
+            if ch.keyword == "ANGLEUNIT" || ch.keyword == "LENGTHUNIT" {
+                fail terrio_crs.proj.CrsError { message: "WKT: unexpected ${ch.keyword} on scale parameter" }
+            }
+        }
+    }
+    .None
+}
+
+/// Find angular unit (in degrees per unit) on a geographic CRS node (`UNIT`, `ANGLEUNIT`, or `CS`/`AXIS`).
+priv fn find_geog_angle_deg(geog: WktNode) -> Option<f64> fails { terrio_crs.proj.CrsError } {
+    for a in geog.args {
+        if a is .Node(ch) {
+            if ch.keyword == "UNIT" || ch.keyword == "ANGLEUNIT" {
+                return .Some(rad_factor_to_deg(read_unit_factor(ch)?))
+            }
+            if ch.keyword == "CS" || ch.keyword == "AXIS" {
+                if find_geog_angle_deg(ch)? is .Some(v) {
+                    return .Some(v)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn collect_geog_proj_bits(geog: WktNode, mut spec: str) -> f64 fails { terrio_crs.proj.CrsError } {
+    let ang_deg = find_geog_angle_deg(geog)? ?? 1.0
     let datum_opt: Option<WktNode> = if find_child(geog, "DATUM") is .Some(d) {
         .Some(d)
     } else if find_child(geog, "ENSEMBLE") is .Some(e) {
@@ -265,7 +347,9 @@ priv fn collect_geog_proj_bits(geog: WktNode, mut spec: str) {
             find_child(datum, "ELLIPSOID")
         }
         if sph is .Some(s) {
-            if arg_f64(s, 1) is .Some(a) && arg_f64(s, 2) is .Some(rf) {
+            if arg_f64(s, 1) is .Some(a_raw) && arg_f64(s, 2) is .Some(rf) {
+                let len_m = wkt_length_factor_m(s)? ?? 1.0
+                let a = a_raw * len_m
                 push_param(mut spec, "a", a)
                 if rf == 0.0 {
                     push_param(mut spec, "b", a)
@@ -275,81 +359,171 @@ priv fn collect_geog_proj_bits(geog: WktNode, mut spec: str) {
             }
         }
         if find_child(datum, "TOWGS84") is .Some(tw) {
-            if tw.args.len() >= 3 {
-                spec.push(" +towgs84=")
-                let count: u64 = if tw.args.len() >= 7 { 7 } else { 3 }
-                for i in 0u64..count {
-                    if i > 0 {
-                        spec.push(",")
-                    }
-                    let v = arg_f64(tw, i) ?? 0.0
-                    std.text.push_f64_trimmed(mut spec, v, 12)
+            if tw.args.len() != 3 && tw.args.len() != 7 {
+                fail terrio_crs.proj.CrsError { message: "WKT: TOWGS84 requires 3 or 7 numeric parameters" }
+            }
+            spec.push(" +towgs84=")
+            for i in 0u64..tw.args.len() {
+                if i > 0 {
+                    spec.push(",")
                 }
+                let .Some(v) = arg_f64(tw, i) else {
+                    fail terrio_crs.proj.CrsError { message: "WKT: TOWGS84 parameter must be numeric" }
+                }
+                std.text.push_f64_trimmed(mut spec, v, 12)
             }
         }
     }
     if find_child(geog, "PRIMEM") is .Some(pm) {
-        if arg_f64(pm, 1) is .Some(deg) && std.f64.abs(deg) > 1e-12 {
-            push_param(mut spec, "pm", deg)
+        if arg_f64(pm, 1) is .Some(raw_pm) {
+            let pm_unit = wkt_angle_factor_deg(pm)? ?? ang_deg
+            let deg = raw_pm * pm_unit
+            if std.f64.abs(deg) > 1e-12 {
+                push_param(mut spec, "pm", deg)
+            }
         }
     }
+    ang_deg
 }
 
-priv fn collect_parameters(container: WktNode, mut spec: str) {
+priv fn collect_parameters(
+    container: WktNode,
+    proj_name: str,
+    default_len_m: f64,
+    default_ang_deg: f64,
+    mut spec: str,
+) fails { terrio_crs.proj.CrsError } {
     for a in container.args {
         if a is .Node(ch) && ch.keyword == "PARAMETER" {
             let pname = normalize_key(first_text(ch))
             let .Some(val) = arg_f64(ch, 1) else { continue }
             match pname {
-                "latitudeoforigin" | "latitudeofcenter" | "latitudeofnaturalorigin" | "latitudeoffalseorigin" | "latitudeofprojectioncentre" =>
-                    push_param(mut spec, "lat_0", val)
-                "centralmeridian" | "longitudeofcenter" | "longitudeofnaturalorigin" | "longitudeoffalseorigin" | "longitudeoforigin" =>
-                    push_param(mut spec, "lon_0", val)
-                "longitudeofprojectioncentre" =>
-                    push_param(mut spec, "lonc", val)
-                "standardparallel1" | "latitudeof1ststandardparallel" => {
-                    push_param(mut spec, "lat_1", val)
-                    if spec.contains("+proj=merc") || spec.contains("+proj=stere") || spec.contains("+proj=eqc") || spec.contains("+proj=cea") {
-                        push_param(mut spec, "lat_ts", val)
+                "latitudeoforigin" | "latitudeofcenter" | "latitudeofnaturalorigin" | "latitudeoffalseorigin" | "latitudeofprojectioncentre" => {
+                    let f = wkt_angle_factor_deg(ch)? ?? default_ang_deg
+                    push_param(mut spec, "lat_0", val * f)
+                }
+                "centralmeridian" | "longitudeofnaturalorigin" | "longitudeoffalseorigin" | "longitudeoforigin" => {
+                    let f = wkt_angle_factor_deg(ch)? ?? default_ang_deg
+                    push_param(mut spec, "lon_0", val * f)
+                }
+                "longitudeofcenter" => {
+                    let f = wkt_angle_factor_deg(ch)? ?? default_ang_deg
+                    if proj_name == "omerc" {
+                        push_param(mut spec, "lonc", val * f)
+                    } else {
+                        push_param(mut spec, "lon_0", val * f)
                     }
                 }
-                "standardparallel2" | "latitudeof2ndstandardparallel" =>
-                    push_param(mut spec, "lat_2", val)
-                "scalefactor" | "scalefactoratnaturalorigin" | "scalefactoroninitialLine" | "scalefactoroninitialline" =>
-                    push_param(mut spec, "k_0", val)
-                "falseeasting" | "eastingatfalseorigin" | "eastingatprojectioncentre" =>
-                    push_param(mut spec, "x_0", val)
-                "falsenorthing" | "northingatfalseorigin" | "northingatprojectioncentre" =>
-                    push_param(mut spec, "y_0", val)
-                "azimuth" | "azimuthofinitialline" | "azimuthatprojectioncentre" =>
-                    push_param(mut spec, "alpha", val)
-                "rectifiedgridangle" | "anglefromrectifiedtoskewgrid" =>
-                    push_param(mut spec, "gamma", val)
-                "satelliteheight" =>
-                    push_param(mut spec, "h", val)
+                "longitudeofprojectioncentre" => {
+                    let f = wkt_angle_factor_deg(ch)? ?? default_ang_deg
+                    push_param(mut spec, "lonc", val * f)
+                }
+                "standardparallel1" | "latitudeof1ststandardparallel" | "latitudeofstandardparallel" => {
+                    let f = wkt_angle_factor_deg(ch)? ?? default_ang_deg
+                    let deg = val * f
+                    push_param(mut spec, "lat_1", deg)
+                    if proj_name == "merc" || proj_name == "stere" || proj_name == "eqc" || proj_name == "cea" {
+                        push_param(mut spec, "lat_ts", deg)
+                    }
+                }
+                "standardparallel2" | "latitudeof2ndstandardparallel" => {
+                    let f = wkt_angle_factor_deg(ch)? ?? default_ang_deg
+                    push_param(mut spec, "lat_2", val * f)
+                }
+                "scalefactor" | "scalefactoratnaturalorigin" | "scalefactoroninitialline" => {
+                    let f = wkt_scale_factor(ch)? ?? 1.0
+                    push_param(mut spec, "k_0", val * f)
+                }
+                "falseeasting" | "eastingatfalseorigin" | "eastingatprojectioncentre" => {
+                    let f = wkt_length_factor_m(ch)? ?? default_len_m
+                    push_param(mut spec, "x_0", val * f)
+                }
+                "falsenorthing" | "northingatfalseorigin" | "northingatprojectioncentre" => {
+                    let f = wkt_length_factor_m(ch)? ?? default_len_m
+                    push_param(mut spec, "y_0", val * f)
+                }
+                "azimuth" | "azimuthofinitialline" | "azimuthatprojectioncentre" => {
+                    let f = wkt_angle_factor_deg(ch)? ?? default_ang_deg
+                    push_param(mut spec, "alpha", val * f)
+                }
+                "rectifiedgridangle" | "anglefromrectifiedtoskewgrid" => {
+                    let f = wkt_angle_factor_deg(ch)? ?? default_ang_deg
+                    push_param(mut spec, "gamma", val * f)
+                }
+                "satelliteheight" => {
+                    let f = wkt_length_factor_m(ch)? ?? default_len_m
+                    push_param(mut spec, "h", val * f)
+                }
+                "longitudeof1stpoint" => {
+                    let f = wkt_angle_factor_deg(ch)? ?? default_ang_deg
+                    push_param(mut spec, "lon_1", val * f)
+                }
+                "latitudeof1stpoint" => {
+                    let f = wkt_angle_factor_deg(ch)? ?? default_ang_deg
+                    push_param(mut spec, "lat_1", val * f)
+                }
+                "longitudeof2ndpoint" => {
+                    let f = wkt_angle_factor_deg(ch)? ?? default_ang_deg
+                    push_param(mut spec, "lon_2", val * f)
+                }
+                "latitudeof2ndpoint" => {
+                    let f = wkt_angle_factor_deg(ch)? ?? default_ang_deg
+                    push_param(mut spec, "lat_2", val * f)
+                }
                 _ => ()
             }
         }
     }
 }
 
-priv fn find_linear_unit(node: WktNode) -> Option<f64> {
+priv fn find_linear_unit(node: WktNode) -> Option<f64> fails { terrio_crs.proj.CrsError } {
     // Check direct UNIT / LENGTHUNIT, or CS -> LENGTHUNIT / AXIS -> LENGTHUNIT
     for a in node.args {
         if a is .Node(ch) {
             if ch.keyword == "UNIT" || ch.keyword == "LENGTHUNIT" {
-                if arg_f64(ch, 1) is .Some(v) && v > 0.0 {
-                    return .Some(v)
-                }
+                return .Some(read_unit_factor(ch)?)
             }
             if ch.keyword == "CS" || ch.keyword == "AXIS" {
-                if find_linear_unit(ch) is .Some(v) {
+                if find_linear_unit(ch)? is .Some(v) {
                     return .Some(v)
                 }
             }
         }
     }
     .None
+}
+
+priv fn find_axis_vertical_dir(node: WktNode) -> Option<bool> {
+    for a in node.args {
+        if a is .Node(ch) {
+            if ch.keyword == "AXIS" {
+                for arg in ch.args {
+                    if arg is .Text(t) {
+                        let up = std.text.ascii_upper_str(t.trim())
+                        if up == "DOWN" {
+                            return .Some(true)
+                        }
+                        if up == "UP" {
+                            return .Some(false)
+                        }
+                    }
+                }
+            }
+            if ch.keyword == "CS" {
+                if find_axis_vertical_dir(ch) is .Some(d) {
+                    return .Some(d)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_vertical_down(node: WktNode) -> bool {
+    if find_axis_vertical_dir(node) is .Some(d) {
+        return d
+    }
+    std.text.ascii_lower_str(first_text(node)).contains("depth")
 }
 
 priv fn has_custom_towgs84(node: WktNode) -> bool {
@@ -364,30 +538,171 @@ priv fn has_custom_towgs84(node: WktNode) -> bool {
     false
 }
 
-/// Parse a WKT1 or WKT2 (ISO 19162) CRS string into a `terrio_crs.Crs`.
-pub fn parse_wkt(text: str) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError } {
-    let root = parse_tree(text)?
-    // Unwrap BOUNDCRS[SOURCECRS[...], ...]
-    let effective = if root.keyword == "BOUNDCRS" {
-        if find_child(root, "SOURCECRS") is .Some(sc) && sc.args.len() > 0 {
-            if sc.args[0] is .Node(inner) { inner.clone() } else { root }
-        } else {
-            root
+priv fn is_wgs84_target_node(node: WktNode) -> bool {
+    if extract_epsg_id(node) is .Some(code) {
+        if code == 4326 || code == 4979 || code == 4978 {
+            return true
         }
-    } else {
-        root
+        return false
     }
+    let norm_name = normalize_key(first_text(node))
+    if norm_name.contains("wgs84") || norm_name.contains("worldgeodeticsystem1984") {
+        return true
+    }
+    if find_child(node, "DATUM") is .Some(d) {
+        let dn = normalize_key(first_text(d))
+        if dn.contains("wgs84") || dn.contains("worldgeodeticsystem1984") {
+            return true
+        }
+    }
+    false
+}
 
-    // Fast path: root EPSG authority with no custom TOWGS84 override.
-    if !has_custom_towgs84(effective) {
-        if extract_epsg_id(effective) is .Some(code) {
-            let loaded = try terrio_crs.Crs.from_epsg(code)
-            if loaded is .Ok(c) {
-                return c
+priv fn parse_wkt_bound_transform(
+    tr: WktNode,
+    src_ell: terrio_crs.math.Ell,
+) -> Option<(terrio_crs.datum.Helmert, Option<[f64; 7]>)> fails { terrio_crs.proj.CrsError } {
+    let .Some(meth) = find_child(tr, "METHOD") else {
+        fail terrio_crs.proj.CrsError { message: "WKT BOUNDCRS transformation missing METHOD" }
+    }
+    let mname = first_text(meth)
+    let mnorm = normalize_key(mname)
+    let mcode = extract_epsg_id(meth)
+    let is_geocentric_trans = mcode == .Some(9603) || mcode == .Some(1031) || mnorm.contains("geocentrictranslations")
+    let is_pos_vec = mcode == .Some(9606) || mcode == .Some(1033) || mnorm.contains("positionvector")
+    let is_coord_frame = mcode == .Some(9607) || mcode == .Some(1032) || mnorm.contains("coordinateframe")
+    if !is_geocentric_trans && !is_pos_vec && !is_coord_frame {
+        fail terrio_crs.proj.CrsError {
+            message: "WKT BOUNDCRS: unsupported transformation method `$mname`"
+        }
+    }
+    let dx = 0.0
+    let dy = 0.0
+    let dz = 0.0
+    let rx = 0.0
+    let ry = 0.0
+    let rz = 0.0
+    let ds = 0.0
+    for a in tr.args {
+        if a is .Node(ch) && ch.keyword == "PARAMETER" {
+            let pn = normalize_key(first_text(ch))
+            let .Some(val) = arg_f64(ch, 1) else { continue }
+            match pn {
+                "xaxistranslation" => {
+                    let f = wkt_length_factor_m(ch)? ?? 1.0
+                    dx = val * f
+                }
+                "yaxistranslation" => {
+                    let f = wkt_length_factor_m(ch)? ?? 1.0
+                    dy = val * f
+                }
+                "zaxistranslation" => {
+                    let f = wkt_length_factor_m(ch)? ?? 1.0
+                    dz = val * f
+                }
+                "xaxisrotation" => {
+                    let f = if wkt_angle_factor_deg(ch)? is .Some(deg_f) { deg_f * 3600.0 } else { 1.0 }
+                    rx = val * f
+                }
+                "yaxisrotation" => {
+                    let f = if wkt_angle_factor_deg(ch)? is .Some(deg_f) { deg_f * 3600.0 } else { 1.0 }
+                    ry = val * f
+                }
+                "zaxisrotation" => {
+                    let f = if wkt_angle_factor_deg(ch)? is .Some(deg_f) { deg_f * 3600.0 } else { 1.0 }
+                    rz = val * f
+                }
+                "scaledifference" => {
+                    let f = if wkt_scale_factor(ch)? is .Some(sf) { sf * 1e6 } else { 1.0 }
+                    ds = val * f
+                }
+                _ => ()
             }
         }
     }
+    let _ = src_ell
+    if dx == 0.0 && dy == 0.0 && dz == 0.0 && rx == 0.0 && ry == 0.0 && rz == 0.0 && ds == 0.0 {
+        return .None
+    }
+    let conv = if is_coord_frame {
+        terrio_crs.datum.RotationConvention.CoordinateFrame
+    } else {
+        terrio_crs.datum.RotationConvention.PositionVector
+    }
+    let h = terrio_crs.datum.Helmert.from_params(
+        terrio_crs.datum.Vec3 { x: dx, y: dy, z: dz },
+        terrio_crs.datum.Vec3 { x: rx, y: ry, z: rz },
+        ds,
+        conv,
+        .Approximate,
+        terrio_crs.datum.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    )
+    let tw: Option<[f64; 7]> = if is_coord_frame {
+        .Some([dx, dy, dz, -rx, -ry, -rz, ds])
+    } else {
+        .Some([dx, dy, dz, rx, ry, rz, ds])
+    }
+    .Some((h, tw))
+}
 
+priv fn has_explicit_wkt_def(node: WktNode) -> bool {
+    match node.keyword {
+        "PROJCS" | "PROJCRS" =>
+            find_child(node, "PROJECTION").is_some() || find_child(node, "CONVERSION").is_some()
+        "GEOGCS" | "GEOGCRS" | "GEODCRS" | "GEOCCS" =>
+            find_child(node, "DATUM").is_some() || find_child(node, "ENSEMBLE").is_some()
+        _ => false
+    }
+}
+
+/// Parse a WKT1 or WKT2 (ISO 19162) CRS string into a `terrio_crs.Crs`.
+pub fn parse_wkt(text: str) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError } {
+    let root = parse_tree(text)?
+    if root.keyword == "BOUNDCRS" {
+        let .Some(sc) = find_child(root, "SOURCECRS") else {
+            fail terrio_crs.proj.CrsError { message: "WKT BOUNDCRS missing SOURCECRS" }
+        }
+        if sc.args.len() == 0 {
+            fail terrio_crs.proj.CrsError { message: "WKT BOUNDCRS has empty SOURCECRS" }
+        }
+        let .Node(src_node) = sc.args[0] else {
+            fail terrio_crs.proj.CrsError { message: "WKT BOUNDCRS SOURCECRS missing child CRS node" }
+        }
+        if find_child(root, "TARGETCRS") is .Some(tc) && tc.args.len() > 0 {
+            if tc.args[0] is .Node(tnode) {
+                if !is_wgs84_target_node(tnode) {
+                    fail terrio_crs.proj.CrsError {
+                        message: "WKT BOUNDCRS only supports WGS 84 as TARGETCRS"
+                    }
+                }
+            }
+        }
+        let base = parse_wkt_root_node(src_node)?
+        let tr_opt: Option<WktNode> = if find_child(root, "ABRIDGEDTRANSFORMATION") is .Some(t) {
+            .Some(t)
+        } else {
+            find_child(root, "TRANSFORMATION")
+        }
+        let .Some(tr) = tr_opt else {
+            fail terrio_crs.proj.CrsError { message: "WKT BOUNDCRS missing ABRIDGEDTRANSFORMATION" }
+        }
+        if parse_wkt_bound_transform(tr, base.ell)? is .Some((h, tw)) {
+            let op = terrio_crs.datum.DatumOp.from_towgs84(base.ell, h)
+            let new_params = terrio_crs.ProjParams { towgs84: tw, ..base.params }
+            return terrio_crs.Crs {
+                datum_code: 0
+                ops: [op]
+                grid_ops: []
+                params: new_params
+                ..base
+            }
+        }
+        return base
+    }
+    parse_wkt_root_node(root)?
+}
+
+priv fn parse_wkt_root_node(effective: WktNode) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError } {
     let name = first_text(effective)
     match effective.keyword {
         "COMPD_CS" | "COMPOUNDCRS" => {
@@ -397,26 +712,58 @@ pub fn parse_wkt(text: str) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError }
             for a in effective.args {
                 if a is .Node(ch) {
                     if ch.keyword == "PROJCS" || ch.keyword == "GEOGCS" || ch.keyword == "PROJCRS" || ch.keyword == "GEOGCRS" {
-                        horiz_node = .Some(ch.clone())
+                        if horiz_node.is_none() {
+                            horiz_node = .Some(ch.clone())
+                        }
                     } else if ch.keyword == "VERT_CS" || ch.keyword == "VERTCRS" {
-                        vert_node = .Some(ch.clone())
+                        if vert_node.is_none() {
+                            vert_node = .Some(ch.clone())
+                        }
                     }
                 }
+            }
+            if horiz_node.is_none() {
+                if !has_custom_towgs84(effective) {
+                    if extract_epsg_id(effective) is .Some(code) {
+                        let loaded = try terrio_crs.Crs.from_epsg(code)
+                        if loaded is .Ok(c) {
+                            return c
+                        }
+                    }
+                }
+                fail terrio_crs.proj.CrsError { message: "WKT compound CRS missing horizontal component" }
             }
             let .Some(hn) = horiz_node else {
                 fail terrio_crs.proj.CrsError { message: "WKT compound CRS missing horizontal component" }
             }
             let base = parse_wkt_node(hn)?
             let vert: Option<terrio_crs.VerticalSpec> = if vert_node is .Some(vn) {
-                let vunit = find_linear_unit(vn) ?? 1.0
+                let vunit = find_linear_unit(vn)? ?? 1.0
                 let vname = first_text(vn)
                 let vcode = extract_epsg_id(vn) ?? 0
-                let down = std.text.ascii_lower_str(vname).contains("depth")
+                let down = find_vertical_down(vn)
                 .Some(terrio_crs.VerticalSpec { code: vcode, name: vname, datum: 0, to_meter: vunit, down })
             } else {
                 .None
             }
             let epsg_opt = extract_epsg_id(effective)
+            if !has_custom_towgs84(effective) {
+                if epsg_opt is .Some(code) {
+                    if (try terrio_crs.Crs.from_epsg(code)) is .Ok(cat_crs) {
+                        if terrio_crs.Crs.params_compatible(base, cat_crs) {
+                            let vert_ok = match (vert, cat_crs.vertical) {
+                                (.Some(v1), .Some(v2)) =>
+                                    v1.down == v2.down && std.f64.abs(v1.to_meter - v2.to_meter) < 1e-9
+                                (.None, .None) => true
+                                _ => false
+                            }
+                            if vert_ok {
+                                return cat_crs
+                            }
+                        }
+                    }
+                }
+            }
             terrio_crs.Crs {
                 name: if name.is_empty() { base.name } else { name }
                 epsg: if epsg_opt.is_some() { epsg_opt } else { base.epsg }
@@ -428,20 +775,15 @@ pub fn parse_wkt(text: str) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError }
     }
 }
 
-priv fn parse_wkt_node(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError } {
-    if !has_custom_towgs84(node) {
-        if extract_epsg_id(node) is .Some(code) {
-            let loaded = try terrio_crs.Crs.from_epsg(code)
-            if loaded is .Ok(c) {
-                return c
-            }
-        }
-    }
+priv fn parse_wkt_explicit(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError } {
     let name = first_text(node)
     match node.keyword {
         "GEOGCS" | "GEOGCRS" | "GEODCRS" => {
             let spec = "+proj=longlat"
-            collect_geog_proj_bits(node, mut spec)
+            let ang_deg = collect_geog_proj_bits(node, mut spec)?
+            if std.f64.abs(ang_deg - 1.0) > 1e-12 {
+                push_param(mut spec, "to_deg", ang_deg)
+            }
             let base = terrio_crs.Crs.from_proj(spec)?
             let epsg = extract_epsg_id(node)
             terrio_crs.Crs {
@@ -453,7 +795,10 @@ priv fn parse_wkt_node(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.proj.
         }
         "GEOCCS" => {
             let spec = "+proj=geocent"
-            collect_geog_proj_bits(node, mut spec)
+            let _ = collect_geog_proj_bits(node, mut spec)?
+            if find_linear_unit(node)? is .Some(tm) && std.f64.abs(tm - 1.0) > 1e-12 {
+                push_param(mut spec, "to_meter", tm)
+            }
             let base = terrio_crs.Crs.from_proj(spec)?
             terrio_crs.Crs {
                 name: if name.is_empty() { base.name } else { name }
@@ -475,22 +820,27 @@ priv fn parse_wkt_node(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.proj.
             }
             let spec = "+proj=$proj_name"
             let mnorm = normalize_key(method_raw)
+            let geog_ang_deg = 1.0
             if mnorm == "popularvisualisationpseudomercator" || mnorm == "mercatorauxiliarysphere" {
                 spec.push(" +a=6378137 +b=6378137")
             } else if find_child(node, "GEOGCS") is .Some(g) {
-                collect_geog_proj_bits(g, mut spec)
+                geog_ang_deg = collect_geog_proj_bits(g, mut spec)?
             } else if find_child(node, "BASEGEOGCRS") is .Some(bg) {
-                collect_geog_proj_bits(bg, mut spec)
+                geog_ang_deg = collect_geog_proj_bits(bg, mut spec)?
             }
             if mnorm == "hotineobliquemercatorazimuthcenter" || mnorm == "hotineobliquemercatorvariantb" {
                 spec.push(" +no_uoff")
             }
-            collect_parameters(node, mut spec)
+            let linear_unit = find_linear_unit(node)? ?? 1.0
+            // OGC WKT1 PROJCS expresses false_easting/false_northing in the PROJCS linear unit;
+            // WKT2 PROJCRS parameters carry explicit LENGTHUNIT or default to metres.
+            let default_len_m = if node.keyword == "PROJCS" { linear_unit } else { 1.0 }
+            collect_parameters(node, proj_name, default_len_m, geog_ang_deg, mut spec)?
             if conv is .Some(cv) {
-                collect_parameters(cv, mut spec)
+                collect_parameters(cv, proj_name, 1.0, geog_ang_deg, mut spec)?
             }
-            if find_linear_unit(node) is .Some(tm) && std.f64.abs(tm - 1.0) > 1e-12 {
-                push_param(mut spec, "to_meter", tm)
+            if std.f64.abs(linear_unit - 1.0) > 1e-12 {
+                push_param(mut spec, "to_meter", linear_unit)
             }
             let base = terrio_crs.Crs.from_proj(spec)?
             terrio_crs.Crs {
@@ -501,6 +851,25 @@ priv fn parse_wkt_node(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.proj.
         }
         _ => fail terrio_crs.proj.CrsError { message: "WKT: unsupported root keyword `${node.keyword}`" }
     }
+}
+
+priv fn parse_wkt_node(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError } {
+    if !has_custom_towgs84(node) {
+        if extract_epsg_id(node) is .Some(code) {
+            if (try terrio_crs.Crs.from_epsg(code)) is .Ok(cat_crs) {
+                if !has_explicit_wkt_def(node) {
+                    return cat_crs
+                }
+                let parsed = parse_wkt_explicit(node)?
+                if terrio_crs.Crs.params_compatible(parsed, cat_crs) {
+                    return cat_crs
+                }
+                // Explicit WKT parameters differ from the catalog entry: honor the explicit parameters.
+                return terrio_crs.Crs { epsg: .None, ..parsed }
+            }
+        }
+    }
+    parse_wkt_explicit(node)?
 }
 
 // -----------------------------------------------------------------------------
@@ -525,19 +894,30 @@ priv fn ellipsoid_inv_f(ell: terrio_crs.math.Ell) -> f64 {
     }
 }
 
-priv fn wkt1_method_name(method: str) -> str {
+priv fn wkt1_method_name(method: str, p: terrio_crs.ProjParams) -> str {
     match method {
         "tmerc" => "Transverse_Mercator"
-        "merc" => "Mercator_1SP"
-        "lcc" => "Lambert_Conformal_Conic_2SP"
+        "merc" => if p.lat_ts.is_some() { "Mercator_2SP" } else { "Mercator_1SP" }
+        "lcc" => {
+            if p.lat_1 is .Some(l1) && p.lat_2 is .Some(l2) {
+                if std.f64.abs(l1 - l2) < 1e-12 && std.f64.abs(l1 - p.lat_0) < 1e-12 && std.f64.abs(p.k_0 - 1.0) > 1e-12 {
+                    "Lambert_Conformal_Conic_1SP"
+                } else {
+                    "Lambert_Conformal_Conic_2SP"
+                }
+            } else {
+                "Lambert_Conformal_Conic_1SP"
+            }
+        }
         "aea" => "Albers_Conic_Equal_Area"
-        "stere" => "Polar_Stereographic"
+        "stere" => if std.f64.abs(std.f64.abs(p.lat_0) - 90.0) < 1e-9 { "Polar_Stereographic" } else { "Stereographic" }
         "sterea" => "Oblique_Stereographic"
         "laea" => "Lambert_Azimuthal_Equal_Area"
         "eqdc" => "Equidistant_Conic"
-        "omerc" => "Hotine_Oblique_Mercator"
-        "somerc" => "Hotine_Oblique_Mercator_Azimuth_Center"
-        "krovak" | "mod_krovak" => "Krovak"
+        "omerc" => if p.no_uoff { "Hotine_Oblique_Mercator_Azimuth_Center" } else { "Hotine_Oblique_Mercator" }
+        "somerc" => "Swiss_Oblique_Cylindrical"
+        "krovak" => "Krovak"
+        "mod_krovak" => "Krovak_Modified"
         "cass" => "Cassini_Soldner"
         "poly" => "Polyconic"
         "eqc" => "Equirectangular"
@@ -557,6 +937,56 @@ priv fn wkt1_method_name(method: str) -> str {
     }
 }
 
+/// Public OGC/WKT2/PROJJSON method name for a `Projection` method and parameters.
+pub fn ogc_method_name(method: str, p: terrio_crs.ProjParams) -> str {
+    match method {
+        "tmerc" => "Transverse Mercator"
+        "merc" => if p.lat_ts.is_some() { "Mercator (variant B)" } else { "Mercator (variant A)" }
+        "lcc" => {
+            if p.lat_1 is .Some(l1) && p.lat_2 is .Some(l2) {
+                if std.f64.abs(l1 - l2) < 1e-12 && std.f64.abs(l1 - p.lat_0) < 1e-12 && std.f64.abs(p.k_0 - 1.0) > 1e-12 {
+                    "Lambert Conic Conformal (1SP)"
+                } else {
+                    "Lambert Conic Conformal (2SP)"
+                }
+            } else {
+                "Lambert Conic Conformal (1SP)"
+            }
+        }
+        "aea" => "Albers Equal Area"
+        "stere" => {
+            if std.f64.abs(std.f64.abs(p.lat_0) - 90.0) < 1e-9 {
+                if p.lat_ts.is_some() { "Polar Stereographic (variant B)" } else { "Polar Stereographic (variant A)" }
+            } else {
+                "Stereographic"
+            }
+        }
+        "sterea" => "Oblique Stereographic"
+        "laea" => "Lambert Azimuthal Equal Area"
+        "eqdc" => "Equidistant Conic"
+        "omerc" => if p.no_uoff { "Hotine Oblique Mercator (variant B)" } else { "Hotine Oblique Mercator (variant A)" }
+        "somerc" => "Swiss Oblique Cylindrical"
+        "krovak" => "Krovak (North Orientated)"
+        "mod_krovak" => "Krovak Modified (North Orientated)"
+        "cass" => "Cassini-Soldner"
+        "poly" => "American Polyconic"
+        "eqc" => "Equidistant Cylindrical"
+        "sinu" => "Sinusoidal"
+        "bonne" => "Bonne"
+        "mill" => "Miller Cylindrical"
+        "cea" => "Cylindrical Equal Area"
+        "eqearth" => "Equal Earth"
+        "aeqd" => "Azimuthal Equidistant"
+        "ortho" => "Orthographic"
+        "geos" => "Geostationary Satellite"
+        "robin" => "Robinson"
+        "eck4" => "Eckert IV"
+        "natearth" => "Natural Earth"
+        "moll" => "Mollweide"
+        _ => method.clone()
+    }
+}
+
 priv fn unit_name_for(to_meter: f64) -> str {
     if std.f64.abs(to_meter - 1.0) < 1e-12 {
         "metre"
@@ -571,18 +1001,84 @@ priv fn unit_name_for(to_meter: f64) -> str {
     }
 }
 
+priv fn effective_false_offsets(c: terrio_crs.Crs, method: str) -> (f64, f64) {
+    if (method == "krovak" || method == "mod_krovak") && !c.params.czech {
+        (-c.x0, -c.y0)
+    } else {
+        (c.x0, c.y0)
+    }
+}
+
 /// Export a `Crs` as a PROJ4 string (`+proj=...`).
 pub fn to_proj4(c: terrio_crs.Crs) -> str {
     if !c.proj_spec.is_empty() {
         return c.proj_spec.clone()
     }
+    let method = terrio_crs.proj.Projection.method_name(c.proj)
     let out = if c.is_geocentric {
         "+proj=geocent"
     } else if c.is_geographic {
         "+proj=longlat"
     } else {
-        let m = terrio_crs.proj.Projection.method_name(c.proj)
-        "+proj=$m"
+        "+proj=$method"
+    }
+    let p = c.params
+    if !c.is_geographic && !c.is_geocentric {
+        if std.f64.abs(p.lat_0) > 1e-12 || method == "tmerc" || method == "lcc" || method == "aea" || method == "stere" || method == "eqdc" || method == "laea" || method == "sterea" || method == "somerc" || method == "omerc" || method == "krovak" || method == "mod_krovak" {
+            push_param(mut out, "lat_0", p.lat_0)
+        }
+        if method == "omerc" {
+            if p.lonc is .Some(lc) {
+                push_param(mut out, "lonc", lc)
+            }
+            if p.alpha is .Some(al) {
+                push_param(mut out, "alpha", al)
+            }
+            if p.gamma is .Some(ga) {
+                push_param(mut out, "gamma", ga)
+            }
+            if p.lon_1 is .Some(l1) { push_param(mut out, "lon_1", l1) }
+            if p.lat_1 is .Some(p1) { push_param(mut out, "lat_1", p1) }
+            if p.lon_2 is .Some(l2) { push_param(mut out, "lon_2", l2) }
+            if p.lat_2 is .Some(p2) { push_param(mut out, "lat_2", p2) }
+            if p.no_rot { out.push(" +no_rot") }
+            if p.no_uoff { out.push(" +no_uoff") }
+        } else {
+            if std.f64.abs(c.lam0) > 1e-12 {
+                push_param(mut out, "lon_0", terrio_crs.math.rad_to_deg(c.lam0))
+            }
+            if p.lat_1 is .Some(l1) { push_param(mut out, "lat_1", l1) }
+            if p.lat_2 is .Some(l2) { push_param(mut out, "lat_2", l2) }
+            if p.lat_ts is .Some(ts) { push_param(mut out, "lat_ts", ts) }
+            if p.alpha is .Some(al) { push_param(mut out, "alpha", al) }
+        }
+        if std.f64.abs(p.k_0 - 1.0) > 1e-12 || method == "tmerc" || method == "krovak" || method == "mod_krovak" {
+            push_param(mut out, "k_0", p.k_0)
+        }
+        if p.h is .Some(hv) {
+            push_param(mut out, "h", hv)
+            if p.sweep_x { out.push(" +sweep=x") }
+        }
+        if p.czech { out.push(" +czech") }
+        if p.hyperbolic { out.push(" +hyperbolic") }
+        if p.guam { out.push(" +guam") }
+        if p.over { out.push(" +over") }
+        let (ex0, ey0) = effective_false_offsets(c, method)
+        if std.f64.abs(ex0) > 1e-9 {
+            push_param(mut out, "x_0", ex0)
+        }
+        if std.f64.abs(ey0) > 1e-9 {
+            push_param(mut out, "y_0", ey0)
+        }
+        if std.f64.abs(c.to_meter - 1.0) > 1e-12 {
+            push_param(mut out, "to_meter", c.to_meter)
+        } else {
+            out.push(" +units=m")
+        }
+    } else if c.is_geocentric && std.f64.abs(c.to_meter - 1.0) > 1e-12 {
+        push_param(mut out, "to_meter", c.to_meter)
+    } else if c.is_geographic && std.f64.abs(c.to_deg - 1.0) > 1e-12 {
+        push_param(mut out, "to_deg", c.to_deg)
     }
     push_param(mut out, "a", c.ell.a)
     let rf = ellipsoid_inv_f(c.ell)
@@ -591,20 +1087,11 @@ pub fn to_proj4(c: terrio_crs.Crs) -> str {
     } else {
         push_param(mut out, "rf", rf)
     }
-    if !c.is_geographic && !c.is_geocentric {
-        if std.f64.abs(c.lam0) > 1e-12 {
-            push_param(mut out, "lon_0", terrio_crs.math.rad_to_deg(c.lam0))
-        }
-        if std.f64.abs(c.x0) > 1e-9 {
-            push_param(mut out, "x_0", c.x0)
-        }
-        if std.f64.abs(c.y0) > 1e-9 {
-            push_param(mut out, "y_0", c.y0)
-        }
-        if std.f64.abs(c.to_meter - 1.0) > 1e-12 {
-            push_param(mut out, "to_meter", c.to_meter)
-        } else {
-            out.push(" +units=m")
+    if p.towgs84 is .Some(tw) {
+        out.push(" +towgs84=")
+        for i in 0u64..7 {
+            if i > 0 { out.push(",") }
+            std.text.push_f64_trimmed(mut out, tw[i], 12)
         }
     }
     if std.f64.abs(c.pm_rad) > 1e-12 {
@@ -619,6 +1106,17 @@ priv fn wkt1_geogcs(c: terrio_crs.Crs) -> str {
     let rf = fmt_num(ellipsoid_inv_f(c.ell))
     let pm_deg = fmt_num(terrio_crs.math.rad_to_deg(c.pm_rad))
     let gname = if c.is_geographic { wkt_escape(c.name) } else { "unknown" }
+    let tw_str = if c.params.towgs84 is .Some(tw) {
+        let s = ",TOWGS84["
+        for i in 0u64..7 {
+            if i > 0 { s.push(",") }
+            std.text.push_f64_trimmed(mut s, tw[i], 12)
+        }
+        s.push("]")
+        s
+    } else {
+        ""
+    }
     let dauth = if c.datum_code != 0 { ",AUTHORITY[\"EPSG\",\"${c.datum_code}\"]" } else { "" }
     let gauth = if c.geog_code != 0 {
         ",AUTHORITY[\"EPSG\",\"${c.geog_code}\"]"
@@ -627,7 +1125,116 @@ priv fn wkt1_geogcs(c: terrio_crs.Crs) -> str {
     } else {
         ""
     }
-    "GEOGCS[\"$gname\",DATUM[\"$gname\",SPHEROID[\"ellipsoid\",$a,$rf]$dauth],PRIMEM[\"Greenwich\",$pm_deg],UNIT[\"degree\",0.0174532925199433]$gauth]"
+    let ang_unit = if c.is_geographic && std.f64.abs(c.to_deg - 1.0) > 1e-12 {
+        let f = fmt_num(c.to_deg * terrio_crs.math.DEG_TO_RAD)
+        let un = if std.f64.abs(c.to_deg - 0.9) < 1e-9 { "grad" } else { "unit" }
+        "UNIT[\"$un\",$f]"
+    } else {
+        "UNIT[\"degree\",0.0174532925199433]"
+    }
+    "GEOGCS[\"$gname\",DATUM[\"$gname\",SPHEROID[\"ellipsoid\",$a,$rf]$tw_str$dauth],PRIMEM[\"Greenwich\",$pm_deg],$ang_unit$gauth]"
+}
+
+priv fn push_wkt1_param(mut out: str, name: str, val: f64) {
+    let vs = fmt_num(val)
+    out.push(",PARAMETER[\"$name\",$vs]")
+}
+
+priv fn wkt1_params(c: terrio_crs.Crs, method: str) -> str {
+    let out = ""
+    let p = c.params
+    let lon0 = terrio_crs.math.rad_to_deg(c.lam0)
+    let (ex0, ey0) = effective_false_offsets(c, method)
+    // WKT1 false_easting and false_northing are in the PROJCS linear unit.
+    let x0_u = ex0 / c.to_meter
+    let y0_u = ey0 / c.to_meter
+    match method {
+        "tmerc" | "sterea" | "somerc" | "krovak" | "mod_krovak" => {
+            push_wkt1_param(mut out, "latitude_of_origin", p.lat_0)
+            push_wkt1_param(mut out, "central_meridian", lon0)
+            push_wkt1_param(mut out, "scale_factor", p.k_0)
+        }
+        "merc" => {
+            push_wkt1_param(mut out, "central_meridian", lon0)
+            if p.lat_ts is .Some(ts) {
+                push_wkt1_param(mut out, "standard_parallel_1", ts)
+            } else {
+                push_wkt1_param(mut out, "scale_factor", p.k_0)
+            }
+        }
+        "lcc" => {
+            push_wkt1_param(mut out, "latitude_of_origin", p.lat_0)
+            push_wkt1_param(mut out, "central_meridian", lon0)
+            if p.lat_1 is .Some(l1) { push_wkt1_param(mut out, "standard_parallel_1", l1) }
+            if p.lat_2 is .Some(l2) { push_wkt1_param(mut out, "standard_parallel_2", l2) }
+            if std.f64.abs(p.k_0 - 1.0) > 1e-12 {
+                push_wkt1_param(mut out, "scale_factor", p.k_0)
+            }
+        }
+        "aea" | "eqdc" => {
+            if p.lat_1 is .Some(l1) { push_wkt1_param(mut out, "standard_parallel_1", l1) }
+            if p.lat_2 is .Some(l2) { push_wkt1_param(mut out, "standard_parallel_2", l2) }
+            push_wkt1_param(mut out, "latitude_of_center", p.lat_0)
+            push_wkt1_param(mut out, "longitude_of_center", lon0)
+        }
+        "stere" => {
+            push_wkt1_param(mut out, "latitude_of_origin", p.lat_0)
+            push_wkt1_param(mut out, "central_meridian", lon0)
+            if p.lat_ts is .Some(ts) {
+                push_wkt1_param(mut out, "standard_parallel_1", ts)
+            } else {
+                push_wkt1_param(mut out, "scale_factor", p.k_0)
+            }
+        }
+        "laea" | "cass" | "poly" | "aeqd" => {
+            push_wkt1_param(mut out, "latitude_of_center", p.lat_0)
+            push_wkt1_param(mut out, "longitude_of_center", lon0)
+        }
+        "ortho" => {
+            push_wkt1_param(mut out, "latitude_of_origin", p.lat_0)
+            push_wkt1_param(mut out, "central_meridian", lon0)
+            if p.alpha is .Some(al) { push_wkt1_param(mut out, "azimuth", al) }
+            if std.f64.abs(p.k_0 - 1.0) > 1e-12 { push_wkt1_param(mut out, "scale_factor", p.k_0) }
+        }
+        "eqc" => {
+            if p.lat_ts is .Some(ts) { push_wkt1_param(mut out, "standard_parallel_1", ts) }
+            push_wkt1_param(mut out, "latitude_of_origin", p.lat_0)
+            push_wkt1_param(mut out, "central_meridian", lon0)
+        }
+        "cea" => {
+            if p.lat_ts is .Some(ts) {
+                push_wkt1_param(mut out, "standard_parallel_1", ts)
+            } else if std.f64.abs(p.k_0 - 1.0) > 1e-12 {
+                push_wkt1_param(mut out, "scale_factor", p.k_0)
+            }
+            push_wkt1_param(mut out, "central_meridian", lon0)
+        }
+        "bonne" => {
+            if p.lat_1 is .Some(l1) { push_wkt1_param(mut out, "standard_parallel_1", l1) }
+            push_wkt1_param(mut out, "central_meridian", lon0)
+        }
+        "omerc" => {
+            push_wkt1_param(mut out, "latitude_of_center", p.lat_0)
+            if p.lonc is .Some(lc) { push_wkt1_param(mut out, "longitude_of_center", lc) }
+            if p.alpha is .Some(al) { push_wkt1_param(mut out, "azimuth", al) }
+            if p.gamma is .Some(ga) { push_wkt1_param(mut out, "rectified_grid_angle", ga) }
+            if p.lon_1 is .Some(l1) { push_wkt1_param(mut out, "longitude_of_1st_point", l1) }
+            if p.lat_1 is .Some(p1) { push_wkt1_param(mut out, "latitude_of_1st_point", p1) }
+            if p.lon_2 is .Some(l2) { push_wkt1_param(mut out, "longitude_of_2nd_point", l2) }
+            if p.lat_2 is .Some(p2) { push_wkt1_param(mut out, "latitude_of_2nd_point", p2) }
+            push_wkt1_param(mut out, "scale_factor", p.k_0)
+        }
+        "geos" => {
+            push_wkt1_param(mut out, "central_meridian", lon0)
+            if p.h is .Some(hv) { push_wkt1_param(mut out, "satellite_height", hv / c.to_meter) }
+        }
+        _ => {
+            push_wkt1_param(mut out, "central_meridian", lon0)
+        }
+    }
+    push_wkt1_param(mut out, "false_easting", x0_u)
+    push_wkt1_param(mut out, "false_northing", y0_u)
+    out
 }
 
 /// Export a `Crs` as an OGC WKT1 string.
@@ -640,31 +1247,141 @@ pub fn to_wkt1(c: terrio_crs.Crs) -> str {
         let a = fmt_num(c.ell.a)
         let rf = fmt_num(ellipsoid_inv_f(c.ell))
         let cname = wkt_escape(c.name)
+        let pm_deg = fmt_num(terrio_crs.math.rad_to_deg(c.pm_rad))
+        let uname = unit_name_for(c.to_meter)
+        let tm = fmt_num(c.to_meter)
         let auth = if c.epsg is .Some(code) { ",AUTHORITY[\"EPSG\",\"$code\"]" } else { "" }
-        return "GEOCCS[\"$cname\",DATUM[\"$cname\",SPHEROID[\"ellipsoid\",$a,$rf]],PRIMEM[\"Greenwich\",0],UNIT[\"metre\",1]$auth]"
+        return "GEOCCS[\"$cname\",DATUM[\"$cname\",SPHEROID[\"ellipsoid\",$a,$rf]],PRIMEM[\"Greenwich\",$pm_deg],UNIT[\"$uname\",$tm]$auth]"
     }
     let cname = wkt_escape(c.name)
-    let method = wkt1_method_name(terrio_crs.proj.Projection.method_name(c.proj))
-    let params = ""
-    let lon0 = fmt_num(terrio_crs.math.rad_to_deg(c.lam0))
-    let x0 = fmt_num(c.x0)
-    let y0 = fmt_num(c.y0)
-    params.push(",PARAMETER[\"central_meridian\",$lon0]")
-    params.push(",PARAMETER[\"false_easting\",$x0]")
-    params.push(",PARAMETER[\"false_northing\",$y0]")
+    let mshort = terrio_crs.proj.Projection.method_name(c.proj)
+    let method = wkt1_method_name(mshort, c.params)
+    let params = wkt1_params(c, mshort)
     let uname = unit_name_for(c.to_meter)
     let tm = fmt_num(c.to_meter)
     let auth = if c.epsg is .Some(code) { ",AUTHORITY[\"EPSG\",\"$code\"]" } else { "" }
     let projcs = "PROJCS[\"$cname\",$geog,PROJECTION[\"$method\"]$params,UNIT[\"$uname\",$tm],AXIS[\"Easting\",EAST],AXIS[\"Northing\",NORTH]$auth]"
     if c.vertical is .Some(v) {
         let vname = wkt_escape(v.name)
+        let vuname = unit_name_for(v.to_meter)
         let vtm = fmt_num(v.to_meter)
         let vdir = if v.down { "DOWN" } else { "UP" }
         let vauth = if v.code != 0 { ",AUTHORITY[\"EPSG\",\"${v.code}\"]" } else { "" }
-        "COMPD_CS[\"$cname\",$projcs,VERT_CS[\"$vname\",VERT_DATUM[\"$vname\",2005],UNIT[\"metre\",$vtm],AXIS[\"Gravity-related height\",$vdir]$vauth]$auth]"
+        "COMPD_CS[\"$cname\",$projcs,VERT_CS[\"$vname\",VERT_DATUM[\"$vname\",2005],UNIT[\"$vuname\",$vtm],AXIS[\"Gravity-related height\",$vdir]$vauth]$auth]"
     } else {
         projcs
     }
+}
+
+priv fn push_wkt2_angle(mut out: str, name: str, val: f64) {
+    let vs = fmt_num(val)
+    out.push(",PARAMETER[\"$name\",$vs,ANGLEUNIT[\"degree\",0.0174532925199433]]")
+}
+
+priv fn push_wkt2_length(mut out: str, name: str, val_m: f64) {
+    let vs = fmt_num(val_m)
+    out.push(",PARAMETER[\"$name\",$vs,LENGTHUNIT[\"metre\",1]]")
+}
+
+priv fn push_wkt2_scale(mut out: str, name: str, val: f64) {
+    let vs = fmt_num(val)
+    out.push(",PARAMETER[\"$name\",$vs,SCALEUNIT[\"unity\",1]]")
+}
+
+priv fn wkt2_params(c: terrio_crs.Crs, method: str) -> str {
+    let out = ""
+    let p = c.params
+    let lon0 = terrio_crs.math.rad_to_deg(c.lam0)
+    let (ex0, ey0) = effective_false_offsets(c, method)
+    match method {
+        "tmerc" | "sterea" | "somerc" | "krovak" | "mod_krovak" => {
+            push_wkt2_angle(mut out, "Latitude of natural origin", p.lat_0)
+            push_wkt2_angle(mut out, "Longitude of natural origin", lon0)
+            push_wkt2_scale(mut out, "Scale factor at natural origin", p.k_0)
+        }
+        "merc" => {
+            if p.lat_ts is .Some(ts) {
+                push_wkt2_angle(mut out, "Latitude of 1st standard parallel", ts)
+                push_wkt2_angle(mut out, "Longitude of natural origin", lon0)
+            } else {
+                push_wkt2_angle(mut out, "Latitude of natural origin", p.lat_0)
+                push_wkt2_angle(mut out, "Longitude of natural origin", lon0)
+                push_wkt2_scale(mut out, "Scale factor at natural origin", p.k_0)
+            }
+        }
+        "lcc" => {
+            push_wkt2_angle(mut out, "Latitude of false origin", p.lat_0)
+            push_wkt2_angle(mut out, "Longitude of false origin", lon0)
+            if p.lat_1 is .Some(l1) { push_wkt2_angle(mut out, "Latitude of 1st standard parallel", l1) }
+            if p.lat_2 is .Some(l2) { push_wkt2_angle(mut out, "Latitude of 2nd standard parallel", l2) }
+            if std.f64.abs(p.k_0 - 1.0) > 1e-12 {
+                push_wkt2_scale(mut out, "Scale factor at natural origin", p.k_0)
+            }
+        }
+        "aea" | "eqdc" => {
+            push_wkt2_angle(mut out, "Latitude of false origin", p.lat_0)
+            push_wkt2_angle(mut out, "Longitude of false origin", lon0)
+            if p.lat_1 is .Some(l1) { push_wkt2_angle(mut out, "Latitude of 1st standard parallel", l1) }
+            if p.lat_2 is .Some(l2) { push_wkt2_angle(mut out, "Latitude of 2nd standard parallel", l2) }
+        }
+        "stere" => {
+            push_wkt2_angle(mut out, "Latitude of natural origin", p.lat_0)
+            push_wkt2_angle(mut out, "Longitude of natural origin", lon0)
+            if p.lat_ts is .Some(ts) {
+                push_wkt2_angle(mut out, "Latitude of standard parallel", ts)
+            } else {
+                push_wkt2_scale(mut out, "Scale factor at natural origin", p.k_0)
+            }
+        }
+        "laea" | "cass" | "poly" | "aeqd" => {
+            push_wkt2_angle(mut out, "Latitude of natural origin", p.lat_0)
+            push_wkt2_angle(mut out, "Longitude of natural origin", lon0)
+        }
+        "ortho" => {
+            push_wkt2_angle(mut out, "Latitude of natural origin", p.lat_0)
+            push_wkt2_angle(mut out, "Longitude of natural origin", lon0)
+            if p.alpha is .Some(al) { push_wkt2_angle(mut out, "Azimuth of initial line", al) }
+            if std.f64.abs(p.k_0 - 1.0) > 1e-12 { push_wkt2_scale(mut out, "Scale factor at natural origin", p.k_0) }
+        }
+        "eqc" => {
+            if p.lat_ts is .Some(ts) { push_wkt2_angle(mut out, "Latitude of 1st standard parallel", ts) }
+            push_wkt2_angle(mut out, "Latitude of natural origin", p.lat_0)
+            push_wkt2_angle(mut out, "Longitude of natural origin", lon0)
+        }
+        "cea" => {
+            if p.lat_ts is .Some(ts) {
+                push_wkt2_angle(mut out, "Latitude of 1st standard parallel", ts)
+            } else if std.f64.abs(p.k_0 - 1.0) > 1e-12 {
+                push_wkt2_scale(mut out, "Scale factor at natural origin", p.k_0)
+            }
+            push_wkt2_angle(mut out, "Longitude of natural origin", lon0)
+        }
+        "bonne" => {
+            if p.lat_1 is .Some(l1) { push_wkt2_angle(mut out, "Latitude of 1st standard parallel", l1) }
+            push_wkt2_angle(mut out, "Longitude of natural origin", lon0)
+        }
+        "omerc" => {
+            push_wkt2_angle(mut out, "Latitude of projection centre", p.lat_0)
+            if p.lonc is .Some(lc) { push_wkt2_angle(mut out, "Longitude of projection centre", lc) }
+            if p.alpha is .Some(al) { push_wkt2_angle(mut out, "Azimuth of initial line", al) }
+            if p.gamma is .Some(ga) { push_wkt2_angle(mut out, "Angle from Rectified to Skew Grid", ga) }
+            if p.lon_1 is .Some(l1) { push_wkt2_angle(mut out, "Longitude of 1st point", l1) }
+            if p.lat_1 is .Some(p1) { push_wkt2_angle(mut out, "Latitude of 1st point", p1) }
+            if p.lon_2 is .Some(l2) { push_wkt2_angle(mut out, "Longitude of 2nd point", l2) }
+            if p.lat_2 is .Some(p2) { push_wkt2_angle(mut out, "Latitude of 2nd point", p2) }
+            push_wkt2_scale(mut out, "Scale factor on initial line", p.k_0)
+        }
+        "geos" => {
+            push_wkt2_angle(mut out, "Longitude of natural origin", lon0)
+            if p.h is .Some(hv) { push_wkt2_length(mut out, "Satellite height", hv) }
+        }
+        _ => {
+            push_wkt2_angle(mut out, "Longitude of natural origin", lon0)
+        }
+    }
+    push_wkt2_length(mut out, "False easting", ex0)
+    push_wkt2_length(mut out, "False northing", ey0)
+    out
 }
 
 /// Export a `Crs` as an ISO 19162:2019 WKT2 string.
@@ -672,26 +1389,42 @@ pub fn to_wkt2(c: terrio_crs.Crs) -> str {
     let cname = wkt_escape(c.name)
     let a = fmt_num(c.ell.a)
     let rf = fmt_num(ellipsoid_inv_f(c.ell))
+    let pm_deg = fmt_num(terrio_crs.math.rad_to_deg(c.pm_rad))
+    let primem = if std.f64.abs(c.pm_rad) > 1e-12 {
+        ",PRIMEM[\"custom\",$pm_deg,ANGLEUNIT[\"degree\",0.0174532925199433]]"
+    } else {
+        ",PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]]"
+    }
     let id_str = if c.epsg is .Some(code) { ",ID[\"EPSG\",$code]" } else { "" }
-    let base_geog = "BASEGEOGCRS[\"$cname\",DATUM[\"$cname\",ELLIPSOID[\"ellipsoid\",$a,$rf,LENGTHUNIT[\"metre\",1]]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]]]"
+    let base_geog = "BASEGEOGCRS[\"$cname\",DATUM[\"$cname\",ELLIPSOID[\"ellipsoid\",$a,$rf,LENGTHUNIT[\"metre\",1]]]$primem]"
     if c.is_geographic {
-        return "GEOGCRS[\"$cname\",DATUM[\"$cname\",ELLIPSOID[\"ellipsoid\",$a,$rf,LENGTHUNIT[\"metre\",1]]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]]$id_str]"
+        let ang_u = if std.f64.abs(c.to_deg - 1.0) > 1e-12 {
+            let f = fmt_num(c.to_deg * terrio_crs.math.DEG_TO_RAD)
+            let un = if std.f64.abs(c.to_deg - 0.9) < 1e-9 { "grad" } else { "unit" }
+            "ANGLEUNIT[\"$un\",$f]"
+        } else {
+            "ANGLEUNIT[\"degree\",0.0174532925199433]"
+        }
+        return "GEOGCRS[\"$cname\",DATUM[\"$cname\",ELLIPSOID[\"ellipsoid\",$a,$rf,LENGTHUNIT[\"metre\",1]]]$primem,CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],$ang_u],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],$ang_u]$id_str]"
     }
     if c.is_geocentric {
-        return "GEODCRS[\"$cname\",DATUM[\"$cname\",ELLIPSOID[\"ellipsoid\",$a,$rf,LENGTHUNIT[\"metre\",1]]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[Cartesian,3],AXIS[\"(X)\",geocentricX,ORDER[1],LENGTHUNIT[\"metre\",1]],AXIS[\"(Y)\",geocentricY,ORDER[2],LENGTHUNIT[\"metre\",1]],AXIS[\"(Z)\",geocentricZ,ORDER[3],LENGTHUNIT[\"metre\",1]]$id_str]"
+        let uname = unit_name_for(c.to_meter)
+        let tm = fmt_num(c.to_meter)
+        return "GEODCRS[\"$cname\",DATUM[\"$cname\",ELLIPSOID[\"ellipsoid\",$a,$rf,LENGTHUNIT[\"metre\",1]]]$primem,CS[Cartesian,3],AXIS[\"(X)\",geocentricX,ORDER[1],LENGTHUNIT[\"$uname\",$tm]],AXIS[\"(Y)\",geocentricY,ORDER[2],LENGTHUNIT[\"$uname\",$tm]],AXIS[\"(Z)\",geocentricZ,ORDER[3],LENGTHUNIT[\"$uname\",$tm]]$id_str]"
     }
-    let method = wkt1_method_name(terrio_crs.proj.Projection.method_name(c.proj))
-    let lon0 = fmt_num(terrio_crs.math.rad_to_deg(c.lam0))
-    let x0 = fmt_num(c.x0)
-    let y0 = fmt_num(c.y0)
+    let mshort = terrio_crs.proj.Projection.method_name(c.proj)
+    let method = ogc_method_name(mshort, c.params)
+    let params = wkt2_params(c, mshort)
     let uname = unit_name_for(c.to_meter)
     let tm = fmt_num(c.to_meter)
-    let projcrs = "PROJCRS[\"$cname\",$base_geog,CONVERSION[\"$cname\",METHOD[\"$method\"],PARAMETER[\"Longitude of natural origin\",$lon0,ANGLEUNIT[\"degree\",0.0174532925199433]],PARAMETER[\"False easting\",$x0,LENGTHUNIT[\"$uname\",$tm]],PARAMETER[\"False northing\",$y0,LENGTHUNIT[\"$uname\",$tm]]],CS[Cartesian,2],AXIS[\"easting (E)\",east,ORDER[1],LENGTHUNIT[\"$uname\",$tm]],AXIS[\"northing (N)\",north,ORDER[2],LENGTHUNIT[\"$uname\",$tm]]$id_str]"
+    let projcrs = "PROJCRS[\"$cname\",$base_geog,CONVERSION[\"$cname\",METHOD[\"$method\"]$params],CS[Cartesian,2],AXIS[\"easting (E)\",east,ORDER[1],LENGTHUNIT[\"$uname\",$tm]],AXIS[\"northing (N)\",north,ORDER[2],LENGTHUNIT[\"$uname\",$tm]]$id_str]"
     if c.vertical is .Some(v) {
         let vname = wkt_escape(v.name)
+        let vuname = unit_name_for(v.to_meter)
+        let vtm = fmt_num(v.to_meter)
         let vdir = if v.down { "down" } else { "up" }
         let vid = if v.code != 0 { ",ID[\"EPSG\",${v.code}]" } else { "" }
-        "COMPOUNDCRS[\"$cname\",$projcrs,VERTCRS[\"$vname\",VDATUM[\"$vname\"],CS[vertical,1],AXIS[\"gravity-related height (H)\",$vdir,LENGTHUNIT[\"metre\",1]]$vid]$id_str]"
+        "COMPOUNDCRS[\"$cname\",$projcrs,VERTCRS[\"$vname\",VDATUM[\"$vname\"],CS[vertical,1],AXIS[\"gravity-related height (H)\",$vdir,LENGTHUNIT[\"$vuname\",$vtm]]$vid]$id_str]"
     } else {
         projcrs
     }
