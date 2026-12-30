@@ -202,6 +202,10 @@ priv fn push_geokey_ellipsoid(
                 fail terrio_crs.proj.CrsError { message: "GeoKeys: GeogSemiMinorAxisGeoKey (2058) must be finite and positive" }
             }
             push_f64_param(mut spec, "b", b)
+        } else {
+            fail terrio_crs.proj.CrsError {
+                message: "GeoKeys: GeogSemiMajorAxisGeoKey (2057) requires GeogInvFlatteningGeoKey (2059) or GeogSemiMinorAxisGeoKey (2058)"
+            }
         }
         return true
     }
@@ -341,8 +345,14 @@ pub fn from_geokeys(directory: [u16], doubles: [f64], ascii: str) -> terrio_crs.
     }
     if model_type is .Some(3) {
         let linear_unit = resolve_geokey_linear_unit(shorts, nums)?
+        let ang_deg = resolve_geokey_angular_unit_deg(shorts, nums)?
         let spec = "+proj=geocent"
-        let _ = push_geokey_ellipsoid(shorts, nums, mut spec)?
+        if !push_geokey_ellipsoid(shorts, nums, mut spec)? {
+            fail terrio_crs.proj.CrsError { message: "GeoKeys: geocentric CRS missing ellipsoid keys (2056 or 2057)" }
+        }
+        if nums.get_view(2061) is .Some(v) {
+            push_f64_param(mut spec, "pm", v * ang_deg)
+        }
         if std.f64.abs(linear_unit - 1.0) > 1e-12 {
             push_f64_param(mut spec, "to_meter", linear_unit)
         }
@@ -394,6 +404,10 @@ pub fn from_geokeys(directory: [u16], doubles: [f64], ascii: str) -> terrio_crs.
                 push_f64_param(mut spec, "rf", rf)
             } else {
                 push_f64_param(mut spec, "b", geog_crs.ell.a)
+            }
+        } else {
+            fail terrio_crs.proj.CrsError {
+                message: "GeoKeys: user-defined CRS requires GeographicTypeGeoKey (2048) or ellipsoid keys (2056/2057)"
             }
         }
     }
@@ -456,10 +470,8 @@ pub fn from_geokeys(directory: [u16], doubles: [f64], ascii: str) -> terrio_crs.
             push_f64_param(mut spec, "lat_0", pole)
         }
     }
-    let has_custom_pm = false
     if nums.get_view(2061) is .Some(v) {
         push_f64_param(mut spec, "pm", v * ang_deg)
-        has_custom_pm = true
     } else if ref_gcs is .Some(geog_crs) && std.f64.abs(geog_crs.pm_rad) > 1e-12 {
         push_f64_param(mut spec, "pm", terrio_crs.math.rad_to_deg(geog_crs.pm_rad))
     }
@@ -479,7 +491,6 @@ pub fn from_geokeys(directory: [u16], doubles: [f64], ascii: str) -> terrio_crs.
             std.text.push_f64_trimmed(mut spec, towgs[i], 12)
         }
     }
-    let _ = has_custom_pm
     let base = terrio_crs.Crs.from_proj(spec)?
     let with_datum = if towgs.len() == 0 {
         if ref_gcs is .Some(geog_crs) {
@@ -603,6 +614,8 @@ pub fn to_geokeys(c: terrio_crs.Crs) -> GeoKeys fails { terrio_crs.proj.CrsError
             push_double_key(mut dir, mut doubles, 2057, c.ell.a)
             if c.ell.es != 0.0 {
                 push_double_key(mut dir, mut doubles, 2059, 1.0 / (1.0 - std.f64.sqrt(c.ell.one_es)))
+            } else {
+                push_double_key(mut dir, mut doubles, 2059, 0.0)
             }
             if std.f64.abs(c.pm_rad) > 1e-12 {
                 push_double_key(mut dir, mut doubles, 2061, terrio_crs.math.rad_to_deg(c.pm_rad) / enc_ang_deg)
@@ -615,6 +628,11 @@ pub fn to_geokeys(c: terrio_crs.Crs) -> GeoKeys fails { terrio_crs.proj.CrsError
         push_double_key(mut dir, mut doubles, 2057, c.ell.a)
         if c.ell.es != 0.0 {
             push_double_key(mut dir, mut doubles, 2059, 1.0 / (1.0 - std.f64.sqrt(c.ell.one_es)))
+        } else {
+            push_double_key(mut dir, mut doubles, 2059, 0.0)
+        }
+        if std.f64.abs(c.pm_rad) > 1e-12 {
+            push_double_key(mut dir, mut doubles, 2061, terrio_crs.math.rad_to_deg(c.pm_rad))
         }
         if std.f64.abs(c.to_meter - 1.0) > 1e-12 {
             if linear_unit_to_geokey(c.to_meter) is .Some(uc) {
@@ -658,6 +676,8 @@ pub fn to_geokeys(c: terrio_crs.Crs) -> GeoKeys fails { terrio_crs.proj.CrsError
             push_double_key(mut dir, mut doubles, 2057, c.ell.a)
             if c.ell.es != 0.0 {
                 push_double_key(mut dir, mut doubles, 2059, 1.0 / (1.0 - std.f64.sqrt(c.ell.one_es)))
+            } else {
+                push_double_key(mut dir, mut doubles, 2059, 0.0)
             }
             if std.f64.abs(c.pm_rad) > 1e-12 {
                 push_double_key(mut dir, mut doubles, 2061, terrio_crs.math.rad_to_deg(c.pm_rad))

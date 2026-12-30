@@ -1270,9 +1270,9 @@ priv fn axis_code_for_crs(c: terrio_crs.Crs) -> str {
 }
 
 /// Export a `Crs` as a PROJ4 string (`+proj=...`).
-/// Note: PROJ4 strings represent projection parameters and single `+towgs84` shifts,
-/// not multi-operation EPSG datum pipelines or vertical CRS components; use WKT2 or PROJJSON
-/// to preserve full catalog metadata.
+/// Note: PROJ4 strings represent projection parameters and explicit `+towgs84` shifts,
+/// not catalog datum transformation pipelines or vertical CRS components (matching PROJ and
+/// `terrio crs --proj4`); use WKT2 or PROJJSON to preserve full catalog metadata.
 pub fn to_proj4(c: terrio_crs.Crs) -> str {
     let has_unspec_towgs = c.params.towgs84.is_some() && !c.proj_spec.contains("+towgs84=")
     if !c.proj_spec.is_empty() && !has_unspec_towgs {

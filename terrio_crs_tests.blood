@@ -1387,10 +1387,18 @@ test "WKT/PROJJSON/GeoKeys edge cases: wag4/wag5, geos sweep=x, geocent, grad+pm
     assert Crs.equivalent(gc_pm, Crs.parse(Crs.to_wkt1(gc_pm))?)
     assert Crs.equivalent(gc_pm, Crs.parse(Crs.to_wkt2(gc_pm))?)
     assert Crs.equivalent(gc_pm, Crs.parse(Crs.to_projjson(gc_pm))?)
-    let gc_ft = Crs.from_proj("+proj=geocent +ellps=WGS84 +units=ft")?
+    let gc_ft = Crs.from_proj("+proj=geocent +ellps=WGS84 +pm=2.33722917 +units=ft")?
     let gk_gc = terrio_crs.geokeys.to_geokeys(gc_ft)?
     let gc_rt = terrio_crs.geokeys.from_geokeys(gk_gc.directory.view_of(), gk_gc.doubles.view_of(), gk_gc.ascii)?
     assert Crs.equivalent(gc_ft, gc_rt)
+
+    // GeoKeys rejects user-defined CRS missing both 2048 and ellipsoid keys, and rejects 2057 without 2058/2059
+    let no_ell_dir: Vec<u16> = [1, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 32767]
+    let empty_d: Vec<f64> = []
+    assert (try terrio_crs.geokeys.from_geokeys(no_ell_dir.view_of(), empty_d.view_of(), "")).is_err()
+    let half_ell_dir: Vec<u16> = [1, 1, 0, 3, 1024, 0, 1, 2, 2048, 0, 1, 32767, 2057, 34736, 1, 0]
+    let half_ell_d: Vec<f64> = [6378137.0]
+    assert (try terrio_crs.geokeys.from_geokeys(half_ell_dir.view_of(), half_ell_d.view_of(), "")).is_err()
 
     // Grad geographic CRS with non-zero prime meridian round-trips across WKT1, WKT2, PROJJSON, and GeoKeys
     let grad_pm = Crs.from_proj("+proj=longlat +ellps=GRS80 +to_deg=0.9 +pm=10")?
