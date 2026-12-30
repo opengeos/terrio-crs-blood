@@ -349,7 +349,10 @@ pub fn Laea.inv(l: Laea, x_in: f64, y_in: f64) -> Option<Point2> {
             if rho < 1e-10 {
                 return .Some(Point2 { x: 0.0, y: l.phi0 })
             }
-            let ang = 2.0 * std.f64.asin(0.5 * rho / l.rq)
+            let .Some(half_ang) = terrio_crs.math.aasin_checked(0.5 * rho / l.rq) else {
+                return .None
+            }
+            let ang = 2.0 * half_ang
             let (sce, cce) = std.f64.sin_cos(ang)
             x *= sce
             if l.mode is .Obliq {
@@ -375,7 +378,10 @@ pub fn Laea.inv(l: Laea, x_in: f64, y_in: f64) -> Option<Point2> {
             ab = if l.mode is .SPole { -a } else { a }
         }
     }
-    let phi = terrio_crs.math.authlat_inverse(terrio_crs.math.aasin(ab), l.apa, l.e, l.one_es, l.qp)
+    let .Some(beta) = terrio_crs.math.aasin_checked(ab) else {
+        return .None
+    }
+    let phi = terrio_crs.math.authlat_inverse(beta, l.apa, l.e, l.one_es, l.qp)
     .Some(Point2 { x: std.f64.atan2(x, y), y: phi })
 }
 
@@ -665,59 +671,111 @@ pub fn Poly.fwd(po: Poly, lam: f64, phi: f64) -> Option<Point2> {
 }
 
 pub fn Poly.inv(po: Poly, x: f64, y_in: f64) -> Option<Point2> {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y_in) {
+        return .None
+    }
     if po.es == 0.0 {
         let y = po.phi0 + y_in
         if std.f64.abs(y) <= 1e-10 {
             return .Some(Point2 { x, y: 0.0 })
         }
-        let phi = y
-        let b = x * x + y * y
-        let converged = for _ in 0..10 {
+        let ya = std.f64.abs(y)
+        let b = x * x + ya * ya
+        let lo = 0.0
+        let hi = std.f64.min(ya, terrio_crs.math.HALF_PI - 1e-12)
+        let phi = if ya < terrio_crs.math.HALF_PI - 1e-4 { ya } else { 0.5 * (lo + hi) }
+        let converged = for _ in 0..60 {
             let tp = std.f64.tan(phi)
-            let dphi = (y * (phi * tp + 1.0) - phi - 0.5 * (phi * phi + b) * tp) / ((phi - y) / tp - 1.0)
-            phi -= dphi
-            if std.f64.abs(dphi) <= 1e-12 {
+            let f = 0.5 * (phi * phi + b) * tp + phi - ya * (phi * tp + 1.0)
+            if std.f64.abs(f) <= 1e-14 {
+                break true
+            }
+            if f < 0.0 {
+                lo = phi
+            } else {
+                hi = phi
+            }
+            let dphi = -f / ((phi - ya) / tp - 1.0)
+            let next = phi - dphi
+            if !std.f64.is_finite(next) || next <= lo || next >= hi {
+                next = 0.5 * (lo + hi)
+            }
+            let step = std.f64.abs(next - phi)
+            phi = next
+            if step <= 1e-12 || (hi - lo) <= 1e-12 {
                 break true
             }
         } else {
             false
         }
-        if !converged {
+        if !converged || !std.f64.is_finite(phi) || phi > terrio_crs.math.HALF_PI {
             return .None
         }
-        return .Some(Point2 { x: std.f64.asin(x * std.f64.tan(phi)) / std.f64.sin(phi), y: phi })
+        let signed_phi = if y < 0.0 { -phi } else { phi }
+        let .Some(e_ang) = terrio_crs.math.aasin_checked(x * std.f64.tan(signed_phi)) else {
+            return .None
+        }
+        let sp = std.f64.sin(signed_phi)
+        if std.f64.abs(sp) < 1e-15 {
+            return .None
+        }
+        return .Some(Point2 { x: e_ang / sp, y: signed_phi })
     }
     let y = y_in + po.ml0
     if std.f64.abs(y) <= 1e-10 {
         return .Some(Point2 { x, y: 0.0 })
     }
-    let r = y * y + x * x
-    let phi = y
-    let converged = for _ in 0..20 {
+    let ya = std.f64.abs(y)
+    let r = ya * ya + x * x
+    let lo = 0.0
+    let hi = std.f64.min(terrio_crs.math.Mlfn.inv(po.en, ya), terrio_crs.math.HALF_PI - 1e-12)
+    let phi = if hi < terrio_crs.math.HALF_PI - 1e-4 { hi } else { 0.5 * (lo + hi) }
+    let converged = for _ in 0..60 {
         let (sp, cp) = std.f64.sin_cos(phi)
         let s2ph = sp * cp
-        if std.f64.abs(cp) < 1e-12 {
-            return .None
+        if std.f64.abs(cp) < 1e-12 || std.f64.abs(s2ph) < 1e-15 {
+            phi = 0.5 * (lo + hi)
+            continue
         }
         let mlp0 = std.f64.sqrt(1.0 - po.es * sp * sp)
         let c = sp * mlp0 / cp
         let ml = terrio_crs.math.Mlfn.mlfn(po.en, phi, sp, cp)
         let mlb = ml * ml + r
         let mlp = po.one_es / (mlp0 * mlp0 * mlp0)
-        let dphi = (ml + ml + c * mlb - 2.0 * y * (c * ml + 1.0)) / (po.es * s2ph * (mlb - 2.0 * y * ml) / c + 2.0 * (y - ml) * (c * mlp - 1.0 / s2ph) - mlp - mlp)
-        phi += dphi
-        if std.f64.abs(dphi) <= 1e-12 {
+        let h = ml + ml + c * mlb - 2.0 * ya * (c * ml + 1.0)
+        if std.f64.abs(h) <= 1e-14 {
+            break true
+        }
+        if h < 0.0 {
+            lo = phi
+        } else {
+            hi = phi
+        }
+        let dphi = h / (po.es * s2ph * (mlb - 2.0 * ya * ml) / c + 2.0 * (ya - ml) * (c * mlp - 1.0 / s2ph) - mlp - mlp)
+        let next = phi + dphi
+        if !std.f64.is_finite(next) || next <= lo || next >= hi {
+            next = 0.5 * (lo + hi)
+        }
+        let step = std.f64.abs(next - phi)
+        phi = next
+        if step <= 1e-12 || (hi - lo) <= 1e-12 {
             break true
         }
     } else {
         false
     }
-    if !converged {
+    if !converged || !std.f64.is_finite(phi) || phi > terrio_crs.math.HALF_PI {
         return .None
     }
-    let c = std.f64.sin(phi)
-    let lam = std.f64.asin(x * std.f64.tan(phi) * std.f64.sqrt(1.0 - po.es * c * c)) / c
-    .Some(Point2 { x: lam, y: phi })
+    let signed_phi = if y < 0.0 { -phi } else { phi }
+    let c = std.f64.sin(signed_phi)
+    if std.f64.abs(c) < 1e-15 {
+        return .None
+    }
+    let .Some(e_ang) = terrio_crs.math.aasin_checked(x * std.f64.tan(signed_phi) * std.f64.sqrt(1.0 - po.es * c * c)) else {
+        return .None
+    }
+    .Some(Point2 { x: e_ang / c, y: signed_phi })
 }
 
 // -----------------------------------------------------------------------------
@@ -734,7 +792,7 @@ pub struct Eqc {
 
 pub fn Eqc.new(ell: terrio_crs.math.Ell, phi0: f64, phi1: f64) -> Eqc fails { CrsError } {
     let (sin1, cos1) = std.f64.sin_cos(phi1)
-    if cos1 <= 0.0 {
+    if !std.f64.is_finite(phi1) || std.f64.abs(phi1) >= terrio_crs.math.HALF_PI || cos1 < 1e-10 {
         fail CrsError { message: "eqc: |lat_ts| must be less than 90 degrees" }
     }
     let en = terrio_crs.math.Mlfn.new(ell.es)
@@ -895,9 +953,12 @@ pub fn Cea.new(ell: terrio_crs.math.Ell, k0_in: f64, lat_ts: Option<f64>) -> Cea
     if lat_ts is .Some(ts) {
         t = ts
         k0 = std.f64.cos(t)
-        if k0 < 0.0 {
+        if !std.f64.is_finite(t) || std.f64.abs(t) >= terrio_crs.math.HALF_PI || k0 < 1e-10 {
             fail CrsError { message: "cea: invalid lat_ts" }
         }
+    }
+    if !std.f64.is_finite(k0) || k0 < 1e-10 {
+        fail CrsError { message: "cea: invalid k_0" }
     }
     let qp: f64 = 0.0
     let apa: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -1380,7 +1441,125 @@ priv fn vincenty_inverse(es: f64, phi1: f64, lam1: f64, phi2: f64, lam2: f64) ->
             return .Some(Point2 { x: s, y: azi })
         }
     }
-    .None
+    vincenty_inverse_antipodal(es, phi1, lam1, phi2, lam2)
+}
+
+@derive(Copy)
+priv struct GeodTrial {
+    lam: f64
+    sigma12: f64
+    cos2_a0: f64
+    cos2sm: f64
+    sa2: f64
+    ca2: f64
+}
+
+priv fn geodesic_trial(
+    f: f64,
+    u1: f64,
+    su1: f64,
+    cu1: f64,
+    su2: f64,
+    cu2: f64,
+    alpha1: f64,
+) -> GeodTrial {
+    let (sa1, ca1) = std.f64.sin_cos(alpha1)
+    let sa0 = cu1 * sa1
+    let ca0 = std.f64.hypot(ca1, su1 * sa1)
+    let cos2_a0 = ca0 * ca0
+    let cu2_ca2 = std.f64.sqrt(std.f64.max(0.0, cu2 * cu2 - sa0 * sa0))
+    let sa2 = if cu2 > 0.0 { std.f64.min(1.0, sa0 / cu2) } else { 0.0 }
+    let ca2 = if cu2 > 0.0 { cu2_ca2 / cu2 } else { 1.0 }
+    let sigma1 = if u1 == 0.0 && ca1 < 0.0 {
+        -terrio_crs.math.PI
+    } else {
+        std.f64.atan2(su1, cu1 * ca1)
+    }
+    let omega1 = if u1 == 0.0 && ca1 < 0.0 {
+        -terrio_crs.math.PI
+    } else {
+        std.f64.atan2(sa0 * su1, cu1 * ca1)
+    }
+    let sigma2 = std.f64.atan2(su2, cu2_ca2)
+    let omega2 = std.f64.atan2(sa0 * su2, cu2_ca2)
+    let sigma12 = sigma2 - sigma1
+    let omega12 = omega2 - omega1
+    let cos2sm = std.f64.cos(sigma1 + sigma2)
+    let (ss, cs) = std.f64.sin_cos(sigma12)
+    let c = f / 16.0 * cos2_a0 * (4.0 + f * (4.0 - 3.0 * cos2_a0))
+    let lam = omega12 - (1.0 - c) * f * sa0 * (sigma12 + c * ss * (cos2sm + c * cs * (-1.0 + 2.0 * cos2sm * cos2sm)))
+    GeodTrial { lam, sigma12, cos2_a0, cos2sm, sa2, ca2 }
+}
+
+/// Antipodal-safe geodesic inverse fallback via bisection on initial azimuth
+/// on Bessel's auxiliary sphere, used when Vincenty iteration does not converge.
+priv fn vincenty_inverse_antipodal(es: f64, phi1_in: f64, lam1: f64, phi2_in: f64, lam2: f64) -> Option<Point2> {
+    let f = 1.0 - std.f64.sqrt(1.0 - es)
+    let b = 1.0 - f
+    let l = terrio_crs.math.adjlon(lam2 - lam1)
+    let lonsign: f64 = if l < 0.0 { -1.0 } else { 1.0 }
+    let l_abs = std.f64.abs(l)
+    let phi1 = phi1_in
+    let phi2 = phi2_in
+    let swapp: f64 = if std.f64.abs(phi1) < std.f64.abs(phi2) {
+        let tmp = phi1
+        phi1 = phi2
+        phi2 = tmp
+        -1.0
+    } else {
+        1.0
+    }
+    let latsign: f64 = if phi1 > 0.0 {
+        phi1 = -phi1
+        phi2 = -phi2
+        -1.0
+    } else {
+        1.0
+    }
+    let u1 = std.f64.atan(b * std.f64.tan(phi1))
+    let u2 = std.f64.atan(b * std.f64.tan(phi2))
+    let (su1, cu1) = std.f64.sin_cos(u1)
+    let (su2, cu2) = std.f64.sin_cos(u2)
+    if u1 == 0.0 && u2 == 0.0 && l_abs <= terrio_crs.math.PI * (1.0 - f) {
+        let azi = if lonsign < 0.0 { -terrio_crs.math.HALF_PI } else { terrio_crs.math.HALF_PI }
+        return .Some(Point2 { x: l_abs, y: azi })
+    }
+    let lo = if u1 == 0.0 { terrio_crs.math.HALF_PI } else { 0.0 }
+    let hi = terrio_crs.math.PI
+    if u1 < 0.0 {
+        let mid_trial = geodesic_trial(f, u1, su1, cu1, su2, cu2, terrio_crs.math.HALF_PI)
+        if l_abs >= mid_trial.lam {
+            lo = terrio_crs.math.HALF_PI
+        } else {
+            hi = terrio_crs.math.HALF_PI
+        }
+    }
+    let alpha1 = 0.5 * (lo + hi)
+    for _ in 0..80 {
+        alpha1 = 0.5 * (lo + hi)
+        let tr = geodesic_trial(f, u1, su1, cu1, su2, cu2, alpha1)
+        if tr.lam < l_abs {
+            lo = alpha1
+        } else {
+            hi = alpha1
+        }
+        if hi - lo < 1e-15 {
+            break
+        }
+    }
+    alpha1 = 0.5 * (lo + hi)
+    let tr = geodesic_trial(f, u1, su1, cu1, su2, cu2, alpha1)
+    let u2sq = tr.cos2_a0 * (1.0 - b * b) / (b * b)
+    let a_ = 1.0 + u2sq / 16384.0 * (4096.0 + u2sq * (-768.0 + u2sq * (320.0 - 175.0 * u2sq)))
+    let b_ = u2sq / 1024.0 * (256.0 + u2sq * (-128.0 + u2sq * (74.0 - 47.0 * u2sq)))
+    let (ss, cs) = std.f64.sin_cos(tr.sigma12)
+    let ds = b_ * ss * (tr.cos2sm + b_ / 4.0 * (cs * (-1.0 + 2.0 * tr.cos2sm * tr.cos2sm) - b_ / 6.0 * tr.cos2sm * (-3.0 + 4.0 * ss * ss) * (-3.0 + 4.0 * tr.cos2sm * tr.cos2sm)))
+    let s = b * a_ * (tr.sigma12 - ds)
+    let (sa1, ca1) = std.f64.sin_cos(alpha1)
+    let sa = if swapp < 0.0 { tr.sa2 } else { sa1 }
+    let ca = if swapp < 0.0 { -tr.ca2 } else { ca1 }
+    let azi = std.f64.atan2(sa * lonsign, ca * latsign)
+    .Some(Point2 { x: s, y: azi })
 }
 
 priv fn vincenty_direct(es: f64, phi1: f64, azi1: f64, s: f64) -> Option<Point2> {

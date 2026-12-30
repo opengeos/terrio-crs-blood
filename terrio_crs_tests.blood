@@ -350,8 +350,53 @@ test "transform_bounds includes enclosed South Pole and handles regular boxes" {
         max_x: 10.0
         max_y: 50.0
     })?
-    assert mb.min_x < -1_110_000.0 && mb.max_x > 1_110_000.0
-    assert mb.min_y > 4_860_000.0 && mb.max_y > 6_440_000.0
+    assert_near(mb.min_x, -1113194.9079327357, 1e-4)
+    assert_near(mb.max_x, 1113194.9079327357, 1e-4)
+    assert_near(mb.min_y, 4865942.279503175, 1e-4)
+    assert_near(mb.max_y, 6446275.841017161, 1e-4)
+
+    // Equivalent geographic bounds: in-range boxes stay unchanged (even with densify = 0),
+    // while boxes extending outside [-180, 180] trigger antimeridian wrap detection.
+    let tf_id = Transform.from_specs("EPSG:4326", "EPSG:4326")?
+    let in_range = Transform.transform_bounds_densified(tf_id, terrio_crs.proj.Bounds2 {
+        min_x: -100.0
+        min_y: -10.0
+        max_x: 100.0
+        max_y: 10.0
+    }, 0)?
+    assert_near(in_range.min_x, -100.0, 1e-9)
+    assert_near(in_range.max_x, 100.0, 1e-9)
+    assert_near(in_range.min_y, -10.0, 1e-9)
+    assert_near(in_range.max_y, 10.0, 1e-9)
+
+    let wrapped = Transform.transform_bounds(tf_id, terrio_crs.proj.Bounds2 {
+        min_x: 170.0
+        min_y: -10.0
+        max_x: 190.0
+        max_y: 10.0
+    })?
+    assert_near(wrapped.min_x, -180.0, 1e-9)
+    assert_near(wrapped.max_x, 180.0, 1e-9)
+    assert_near(wrapped.min_y, -10.0, 1e-9)
+    assert_near(wrapped.max_y, 10.0, 1e-9)
+
+    // Partial out-of-domain samples are skipped; all-failing bounds return CrsError.
+    let tf_ortho = Transform.from_specs("EPSG:4326", "+proj=ortho +lat_0=0 +lon_0=0 +datum=WGS84")?
+    let partial = Transform.transform_bounds(tf_ortho, terrio_crs.proj.Bounds2 {
+        min_x: 70.0
+        min_y: -10.0
+        max_x: 110.0
+        max_y: 10.0
+    })?
+    assert std.f64.is_finite(partial.min_x) && std.f64.is_finite(partial.max_x)
+    assert partial.max_x > partial.min_x
+    let all_back = try Transform.transform_bounds(tf_ortho, terrio_crs.proj.Bounds2 {
+        min_x: 140.0
+        min_y: -10.0
+        max_x: 160.0
+        max_y: 10.0
+    })
+    assert all_back.is_err()
 }
 
 test "Crs.equivalent and authority axis order options" {
@@ -360,6 +405,53 @@ test "Crs.equivalent and authority axis order options" {
     let c = Crs.from_epsg(32611)?
     assert Crs.equivalent(a, b)
     assert !Crs.equivalent(a, c)
+
+    // Low-altitude geos projections where fixed mid-latitude probes fail must compare by parameters.
+    let g4 = Crs.from_proj("+proj=geos +h=400000 +datum=WGS84")?
+    let g4b = Crs.from_proj("+proj=geos +h=400000 +datum=WGS84")?
+    let g5 = Crs.from_proj("+proj=geos +h=500000 +datum=WGS84")?
+    assert Crs.equivalent(g4, g4b)
+    assert !Crs.equivalent(g4, g5)
+
+    // Helmert equality must account for pivot effect on the affine operation.
+    let base_wgs = Crs.from_epsg(4326)?
+    let h_origin = terrio_crs.datum.Helmert.from_params(
+        terrio_crs.datum.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        terrio_crs.datum.Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        0.0,
+        .PositionVector,
+        .Approximate,
+        terrio_crs.datum.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    )
+    let h_shifted = terrio_crs.datum.Helmert.from_params(
+        terrio_crs.datum.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        terrio_crs.datum.Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        0.0,
+        .PositionVector,
+        .Approximate,
+        terrio_crs.datum.Vec3 { x: 1_000_000.0, y: 0.0, z: 0.0 },
+    )
+    let crs_p0 = Crs { towgs84: .Some(h_origin.clone()), ..base_wgs.clone() }
+    let crs_p1 = Crs { towgs84: .Some(h_shifted), ..base_wgs.clone() }
+    assert !Crs.equivalent(crs_p0, crs_p1)
+    // Compensating translation for the shifted pivot produces an identical affine transform.
+    let z_rot = terrio_crs.math.SEC_TO_RAD
+    let h_comp = terrio_crs.datum.Helmert.from_params(
+        terrio_crs.datum.Vec3 { x: 0.0, y: 1_000_000.0 * z_rot, z: 0.0 },
+        terrio_crs.datum.Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        0.0,
+        .PositionVector,
+        .Approximate,
+        terrio_crs.datum.Vec3 { x: 1_000_000.0, y: 0.0, z: 0.0 },
+    )
+    let sample_xyz = terrio_crs.datum.Vec3 { x: 4_000_000.0, y: 1_000_000.0, z: 4_800_000.0 }
+    let a0 = terrio_crs.datum.Helmert.apply(h_origin, sample_xyz, .Forward)
+    let a2 = terrio_crs.datum.Helmert.apply(h_comp, sample_xyz, .Forward)
+    assert_near(a0.x, a2.x, 1e-6)
+    assert_near(a0.y, a2.y, 1e-6)
+    assert_near(a0.z, a2.z, 1e-6)
+    let crs_p2 = Crs { towgs84: .Some(h_comp), ..base_wgs }
+    assert Crs.equivalent(crs_p0, crs_p2)
 
     let wgs = Crs.from_epsg(4326)?
     let merc = Crs.from_epsg(3857)?
@@ -370,4 +462,124 @@ test "Crs.equivalent and authority axis order options" {
     let p = Transform.transform_2d(tf_auth, 37.7749, -122.4194)?
     assert_near(p.x, -13627665.271218073, 1e-6)
     assert_near(p.y, 4547675.354340558, 1e-6)
+}
+
+test "projection edge cases: eqc/cea poles, high-flattening cea poles, laea disc, poly, aeqd antipodal, krovak offsets" {
+    // Eqc and Cea must reject |lat_ts| = 90 degrees despite cos(pi/2) ~ 6.1e-17.
+    let bad_eqc = try Crs.from_proj("+proj=eqc +lat_ts=90 +datum=WGS84")
+    assert bad_eqc.is_err()
+    let bad_eqc_s = try Crs.from_proj("+proj=eqc +lat_ts=-90 +datum=WGS84")
+    assert bad_eqc_s.is_err()
+    let bad_cea = try Crs.from_proj("+proj=cea +lat_ts=90 +datum=WGS84")
+    assert bad_cea.is_err()
+
+    // High-flattening ellipsoid CEA round-trips both exact poles and near-pole latitudes.
+    let cea_spec = "+proj=cea +a=6378137 +rf=15"
+    let tf_cea_f = Transform.from_specs("+proj=longlat +a=6378137 +rf=15", cea_spec)?
+    let tf_cea_i = Transform.from_specs(cea_spec, "+proj=longlat +a=6378137 +rf=15")?
+    let p_n = Transform.transform_2d(tf_cea_f, 0.0, 90.0)?
+    let b_n = Transform.transform_2d(tf_cea_i, p_n.x, p_n.y)?
+    assert_near(b_n.y, 90.0, 1e-12)
+    let p_s = Transform.transform_2d(tf_cea_f, 0.0, -90.0)?
+    let b_s = Transform.transform_2d(tf_cea_i, p_s.x, p_s.y)?
+    assert_near(b_s.y, -90.0, 1e-12)
+    let p_89 = Transform.transform_2d(tf_cea_f, 0.0, 89.0)?
+    let b_89 = Transform.transform_2d(tf_cea_i, p_89.x, p_89.y)?
+    assert_near(b_89.y, 89.0, 1e-9)
+
+    // Ellipsoidal LAEA inverse must reject coordinates outside the valid disc.
+    let tf_laea_i = Transform.from_specs("+proj=laea +lat_0=0 +lon_0=0 +datum=WGS84", "EPSG:4326")?
+    let out_of_disc = try Transform.transform_2d(tf_laea_i, 3.0 * 6378137.0, 0.0)
+    assert out_of_disc.is_err()
+
+    // Polyconic inverse round-trips (120, 45) on both sphere and WGS84 within valid latitude bounds.
+    let poly_sph_f = Transform.from_specs("+proj=longlat +ellps=sphere", "+proj=poly +ellps=sphere")?
+    let poly_sph_i = Transform.from_specs("+proj=poly +ellps=sphere", "+proj=longlat +ellps=sphere")?
+    let ps = Transform.transform_2d(poly_sph_f, 120.0, 45.0)?
+    let bs = Transform.transform_2d(poly_sph_i, ps.x, ps.y)?
+    assert_near(bs.x, 120.0, 1e-8)
+    assert_near(bs.y, 45.0, 1e-8)
+
+    let poly_wgs_f = Transform.from_specs("EPSG:4326", "+proj=poly +datum=WGS84")?
+    let poly_wgs_i = Transform.from_specs("+proj=poly +datum=WGS84", "EPSG:4326")?
+    let pw = Transform.transform_2d(poly_wgs_f, 120.0, 45.0)?
+    let bw = Transform.transform_2d(poly_wgs_i, pw.x, pw.y)?
+    assert_near(bw.x, 120.0, 1e-8)
+    assert_near(bw.y, 45.0, 1e-8)
+
+    // AEQD near-antipodal fallback round-trips (179.5, 0.5) and control (179, 0).
+    let aeqd_f = Transform.from_specs("EPSG:4326", "+proj=aeqd +lat_0=0 +lon_0=0 +datum=WGS84")?
+    let aeqd_i = Transform.from_specs("+proj=aeqd +lat_0=0 +lon_0=0 +datum=WGS84", "EPSG:4326")?
+    let pa1 = Transform.transform_2d(aeqd_f, 179.5, 0.5)?
+    let ba1 = Transform.transform_2d(aeqd_i, pa1.x, pa1.y)?
+    assert_near(ba1.x, 179.5, 1e-6)
+    assert_near(ba1.y, 0.5, 1e-6)
+
+    let pa2 = Transform.transform_2d(aeqd_f, -179.5, -0.5)?
+    let ba2 = Transform.transform_2d(aeqd_i, pa2.x, pa2.y)?
+    assert_near(ba2.x, -179.5, 1e-6)
+    assert_near(ba2.y, -0.5, 1e-6)
+
+    let pa_anti = Transform.transform_2d(aeqd_f, 180.0, 0.0)?
+    let ba_anti = Transform.transform_2d(aeqd_i, pa_anti.x, pa_anti.y)?
+    assert_near(std.f64.abs(ba_anti.x), 180.0, 1e-6)
+    assert_near(ba_anti.y, 0.0, 1e-6)
+
+    let aeqd_mid_f = Transform.from_specs("EPSG:4326", "+proj=aeqd +lat_0=40 +lon_0=-96 +datum=WGS84")?
+    let aeqd_mid_i = Transform.from_specs("+proj=aeqd +lat_0=40 +lon_0=-96 +datum=WGS84", "EPSG:4326")?
+    let pa_mid = Transform.transform_2d(aeqd_mid_f, 83.7, -39.8)?
+    let ba_mid = Transform.transform_2d(aeqd_mid_i, pa_mid.x, pa_mid.y)?
+    assert_near(ba_mid.x, 83.7, 1e-6)
+    assert_near(ba_mid.y, -39.8, 1e-6)
+
+    let pa3 = Transform.transform_2d(aeqd_f, 179.0, 0.0)?
+    let ba3 = Transform.transform_2d(aeqd_i, pa3.x, pa3.y)?
+    assert_near(ba3.x, 179.0, 1e-8)
+    assert_near(ba3.y, 0.0, 1e-8)
+
+    // Krovak non-zero +x_0/+y_0 matches PROJ/terrio (applied before non-+czech sign flip) and round-trips.
+    let kr_spec = "+proj=krovak +lat_0=49.5 +lon_0=24.83333333333333 +alpha=30.28813975277778 +k=0.9999 +x_0=1000 +y_0=2000 +ellps=bessel +units=m"
+    let tf_kr_f = Transform.from_specs("+proj=longlat +ellps=bessel", kr_spec)?
+    let tf_kr_i = Transform.from_specs(kr_spec, "+proj=longlat +ellps=bessel")?
+    let p_kr = Transform.transform_2d(tf_kr_f, 14.4378, 50.0755)?
+    assert_near(p_kr.x, -742907.1890214921, 1e-3)
+    assert_near(p_kr.y, -1046567.9139431092, 1e-3)
+    let b_kr = Transform.transform_2d(tf_kr_i, p_kr.x, p_kr.y)?
+    assert_near(b_kr.x, 14.4378, 1e-8)
+    assert_near(b_kr.y, 50.0755, 1e-8)
+
+    let kr_cz_spec = "+proj=krovak +czech +lat_0=49.5 +lon_0=24.83333333333333 +alpha=30.28813975277778 +k=0.9999 +x_0=1000 +y_0=2000 +ellps=bessel +units=m"
+    let tf_cz_f = Transform.from_specs("+proj=longlat +ellps=bessel", kr_cz_spec)?
+    let p_cz = Transform.transform_2d(tf_cz_f, 14.4378, 50.0755)?
+    assert_near(p_cz.x, 742907.1890214921, 1e-3)
+    assert_near(p_cz.y, 1046567.9139431092, 1e-3)
+}
+
+test "inverse round-trips for additional Tier 1 projections" {
+    let cases: Vec<(str, f64, f64)> = [
+        ("EPSG:28992", 4.9041, 52.3676),
+        ("EPSG:2056", 8.5417, 47.3769),
+        ("EPSG:5514", 14.4378, 50.0755),
+        ("+proj=eqdc +lat_0=40 +lon_0=-96 +lat_1=20 +lat_2=60 +ellps=GRS80", -100.0, 45.0),
+        ("+proj=sinu +lon_0=0 +datum=WGS84", 10.0, 45.0),
+        ("+proj=robin +lon_0=0 +datum=WGS84", -73.9857, 40.7484),
+        ("+proj=moll +lon_0=0 +datum=WGS84", 10.0, 45.0),
+        ("+proj=aeqd +lat_0=40 +lon_0=-96 +datum=WGS84", -80.0, 35.0),
+        ("+proj=cass +lat_0=40 +lon_0=-96 +datum=WGS84", -95.0, 41.0),
+        ("+proj=poly +lat_0=40 +lon_0=-96 +datum=WGS84", -95.0, 41.0),
+        ("+proj=eqc +lat_ts=30 +lat_0=0 +lon_0=0 +datum=WGS84", 10.0, 45.0),
+        ("+proj=bonne +lat_1=45 +lon_0=0 +datum=WGS84", 10.0, 40.0),
+        ("+proj=eck4 +lon_0=0 +datum=WGS84", 10.0, 45.0),
+        ("+proj=natearth +lon_0=0 +datum=WGS84", 10.0, 45.0),
+        ("+proj=mill +lon_0=0 +datum=WGS84", 10.0, 45.0),
+    ]
+    for c in cases {
+        let (spec, lon, lat) = c
+        let fwd = Transform.from_specs("EPSG:4326", spec)?
+        let inv = Transform.from_specs(spec, "EPSG:4326")?
+        let xy = Transform.transform_2d(fwd, lon, lat)?
+        let back = Transform.transform_2d(inv, xy.x, xy.y)?
+        assert_near(back.x, lon, 1e-6)
+        assert_near(back.y, lat, 1e-6)
+    }
 }
