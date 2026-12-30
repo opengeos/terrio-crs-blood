@@ -1012,7 +1012,7 @@ priv fn parse_wkt_explicit(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.p
             let mnorm = normalize_key(method_raw)
             let gb = collect_geog_proj_bits(bgn, false, mut spec)?
             if mnorm == "popularvisualisationpseudomercator" || mnorm == "mercatorauxiliarysphere" {
-                spec.push(" +a=6378137 +b=6378137")
+                spec.push(" +R=6378137")
             }
             if mnorm == "hotineobliquemercatorazimuthcenter" || mnorm == "hotineobliquemercatorvariantb" {
                 spec.push(" +no_uoff")
@@ -1042,14 +1042,17 @@ priv fn parse_wkt_explicit(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.p
             let epsg: Option<u32> = if gb.has_towgs { .None } else { extract_epsg_id(node) }
             if !gb.has_towgs {
                 if gb.base_geog_crs is .Some(bgc) {
-                    return terrio_crs.Crs {
-                        name: if name.is_empty() { base.name } else { name }
-                        epsg
-                        datum_code: bgc.datum_code
-                        geog_code: bgc.geog_code
-                        ops: bgc.ops
-                        grid_ops: bgc.grid_ops
-                        ..base
+                    let is_pseudo = mnorm == "popularvisualisationpseudomercator" || mnorm == "mercatorauxiliarysphere"
+                    if is_pseudo || terrio_crs.math.Ell.eq_approx(base.ell, bgc.ell) {
+                        return terrio_crs.Crs {
+                            name: if name.is_empty() { base.name } else { name }
+                            epsg
+                            datum_code: bgc.datum_code
+                            geog_code: bgc.geog_code
+                            ops: bgc.ops
+                            grid_ops: bgc.grid_ops
+                            ..base
+                        }
                     }
                 }
             }

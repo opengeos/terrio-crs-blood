@@ -497,7 +497,7 @@ priv fn parse_projjson_explicit(cur: std.json.Cursor, kind: str, depth: u64) -> 
                 let _ = read_prime_meridian_into(bc, mut spec)?
             }
             if mnorm == "popularvisualisationpseudomercator" {
-                spec.push(" +a=6378137 +b=6378137")
+                spec.push(" +R=6378137")
             }
             if mnorm == "hotineobliquemercatorvariantb" {
                 spec.push(" +no_uoff")
@@ -596,14 +596,17 @@ priv fn parse_projjson_explicit(cur: std.json.Cursor, kind: str, depth: u64) -> 
             }
             let base = terrio_crs.Crs.from_proj(spec)?
             if base_geog_crs is .Some(bgc) {
-                return terrio_crs.Crs {
-                    name: if name.is_empty() { base.name } else { name }
-                    epsg: cursor_epsg_id(cur)
-                    datum_code: bgc.datum_code
-                    geog_code: bgc.geog_code
-                    ops: bgc.ops
-                    grid_ops: bgc.grid_ops
-                    ..base
+                let is_pseudo = mnorm == "popularvisualisationpseudomercator"
+                if is_pseudo || terrio_crs.math.Ell.eq_approx(base.ell, bgc.ell) {
+                    return terrio_crs.Crs {
+                        name: if name.is_empty() { base.name } else { name }
+                        epsg: cursor_epsg_id(cur)
+                        datum_code: bgc.datum_code
+                        geog_code: bgc.geog_code
+                        ops: bgc.ops
+                        grid_ops: bgc.grid_ops
+                        ..base
+                    }
                 }
             }
             terrio_crs.Crs {
