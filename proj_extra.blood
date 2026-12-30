@@ -92,6 +92,8 @@ pub fn ObTran.inv(ob: ObTran, x: f64, y: f64) -> Option<Point2> {
 
 // -----------------------------------------------------------------------------
 // Transverse Mercator Zoned Grid System (`tmerczoned`, EPSG 9824)
+// Per EPSG 9824 (IOGP Guidance Note 7-2, 3.2.3.2) and PROJ 9.9.0 `tmerczoned.cpp`,
+// `+lon_0` is the initial longitude (western edge of zone 1; defaults to 0).
 // -----------------------------------------------------------------------------
 
 pub struct Tmerczoned {
@@ -124,7 +126,8 @@ pub fn Tmerczoned.inv(tz: Tmerczoned, x: f64, y: f64) -> Option<Point2> {
 }
 
 // -----------------------------------------------------------------------------
-// Gnomonic (`gnom`, spherical)
+// Gnomonic (`gnom`, spherical only, matching PROJ's `gnom` which uses spherical
+// formulas on geodetic latitude even when an ellipsoid is specified)
 // -----------------------------------------------------------------------------
 
 @derive(Copy)
@@ -301,7 +304,7 @@ pub struct Wintri {
 
 pub fn Wintri.new(lat_1: f64) -> Wintri fails { CrsError } {
     let cosphi1 = std.f64.cos(lat_1)
-    if cosphi1 == 0.0 {
+    if std.f64.abs(cosphi1) < 1e-12 {
         fail CrsError { message: "wintri: |lat_1| must be < 90 degrees" }
     }
     Wintri { cosphi1 }
@@ -334,7 +337,11 @@ pub fn Wink1.fwd(w: Wink1, lam: f64, phi: f64) -> Option<Point2> {
 }
 
 pub fn Wink1.inv(w: Wink1, x: f64, y: f64) -> Option<Point2> {
-    .Some(Point2 { x: 2.0 * x / (w.cosphi1 + std.f64.cos(y)), y })
+    let denom = w.cosphi1 + std.f64.cos(y)
+    if std.f64.abs(denom) < 1e-12 {
+        return .None
+    }
+    .Some(Point2 { x: 2.0 * x / denom, y })
 }
 
 @derive(Copy)
@@ -407,12 +414,14 @@ pub fn Gstmerc.fwd(g: Gstmerc, lam: f64, phi: f64) -> Option<Point2> {
     let ls = g.c + g.n1 * std.f64.ln(terrio_crs.math.tsfn(-phi, -std.f64.sin(phi), g.e))
     let sin_ls1 = std.f64.sin(l) / std.f64.cosh(ls)
     let ls1 = std.f64.ln(terrio_crs.math.tsfn(-std.f64.asin(sin_ls1), -sin_ls1, 0.0))
+    // Uses `atan(sinh(ls) / cos(l))` matching PROJ `gstmerc.cpp` and `terrio-crs`.
     .Some(Point2 { x: g.n2 * ls1, y: g.ys + g.n2 * std.f64.atan(std.f64.sinh(ls) / std.f64.cos(l)) })
 }
 
 pub fn Gstmerc.inv(g: Gstmerc, x: f64, y: f64) -> Option<Point2> {
     let u = x / g.n2
     let v = (y - g.ys) / g.n2
+    // Uses `atan(sinh(u) / cos(v))` matching PROJ `gstmerc.cpp` and `terrio-crs`.
     let l = std.f64.atan(std.f64.sinh(u) / std.f64.cos(v))
     let sin_c = std.f64.sin(v) / std.f64.cosh(u)
     let lc = std.f64.ln(terrio_crs.math.tsfn(-std.f64.asin(sin_c), -sin_c, 0.0))

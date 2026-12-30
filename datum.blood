@@ -417,12 +417,11 @@ priv fn apply_grid_step(
             return .Some(v)
         }
         if grids.get_view(name) is .Some(gv) {
-            let g = gv.to_owned()
             if kind == "vgridshift" {
-                if terrio_crs.grid.ShiftGrid.apply_vertical(g, v.x, v.y, v.z, 1.0, dir) is .Some(nz) {
+                if terrio_crs.grid.ShiftGrid.apply_vertical(gv, v.x, v.y, v.z, 1.0, dir) is .Some(nz) {
                     return .Some(Vec3 { x: v.x, y: v.y, z: nz })
                 }
-            } else if terrio_crs.grid.ShiftGrid.apply_horizontal(g, v.x, v.y, dir) is .Some(p) {
+            } else if terrio_crs.grid.ShiftGrid.apply_horizontal(gv, v.x, v.y, dir) is .Some(p) {
                 return .Some(Vec3 { x: p.x, y: p.y, z: v.z })
             }
         }

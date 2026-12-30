@@ -1787,11 +1787,11 @@ priv fn build_test_geoid_tiff_deflate() -> Vec<u8> {
     b.push_byte('I')
     b.push_u16_le(42)
     b.push_u32_le(8)
-    // IFD at offset 8: 9 entries = 2 + 9*12 + 4 = 114 bytes -> data starts at 122
-    let pscale_off: u32 = 122
-    let tie_off: u32 = 122 + 24
-    let strip_off: u32 = 122 + 24 + 48
-    b.push_u16_le(9)
+    // IFD at offset 8: 10 entries = 2 + 10*12 + 4 = 126 bytes -> data starts at 134
+    let pscale_off: u32 = 134
+    let tie_off: u32 = 134 + 24
+    let strip_off: u32 = 134 + 24 + 48
+    b.push_u16_le(10)
     push_tiff_entry(mut b, 256, 4, 1, 2)
     push_tiff_entry(mut b, 257, 4, 1, 2)
     push_tiff_entry(mut b, 258, 3, 1, 32)
@@ -1799,6 +1799,7 @@ priv fn build_test_geoid_tiff_deflate() -> Vec<u8> {
     push_tiff_entry(mut b, 273, 4, 1, strip_off)
     push_tiff_entry(mut b, 277, 3, 1, 1)
     push_tiff_entry(mut b, 279, 4, 1, compressed.len().to_u32())
+    push_tiff_entry(mut b, 339, 3, 1, 3)
     push_tiff_entry(mut b, 33550, 12, 3, pscale_off)
     push_tiff_entry(mut b, 33922, 12, 6, tie_off)
     b.push_u32_le(0)
@@ -1818,35 +1819,145 @@ priv fn build_test_geoid_tiff_deflate() -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
+priv fn build_custom_tiff(
+    width: u32,
+    height: u32,
+    spp: u32,
+    compression: u32,
+    sample_format: u32,
+    predictor: u32,
+    raster_type: u32,
+    payload: [u8],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('I')
+    b.push_byte('I')
+    b.push_u16_le(42)
+    b.push_u32_le(8)
+    // 12 IFD entries: 2 + 12*12 + 4 = 150 -> data starts at 158
+    let pscale_off: u32 = 158
+    let tie_off: u32 = 158 + 24
+    let gk_off: u32 = 158 + 24 + 48
+    let strip_off: u32 = 158 + 24 + 48 + 16
+    b.push_u16_le(12)
+    push_tiff_entry(mut b, 256, 4, 1, width)
+    push_tiff_entry(mut b, 257, 4, 1, height)
+    push_tiff_entry(mut b, 258, 3, 1, 32)
+    push_tiff_entry(mut b, 259, 3, 1, compression)
+    push_tiff_entry(mut b, 273, 4, 1, strip_off)
+    push_tiff_entry(mut b, 277, 3, 1, spp)
+    push_tiff_entry(mut b, 279, 4, 1, payload.len().to_u32())
+    push_tiff_entry(mut b, 317, 3, 1, predictor)
+    push_tiff_entry(mut b, 339, 3, 1, sample_format)
+    push_tiff_entry(mut b, 33550, 12, 3, pscale_off)
+    push_tiff_entry(mut b, 33922, 12, 6, tie_off)
+    push_tiff_entry(mut b, 34735, 3, 8, gk_off)
+    b.push_u32_le(0)
+    // PixelScale: dx=1.0, dy=1.0, dz=0.0
+    b.push_u64_le(std.f64.to_bits(1.0))
+    b.push_u64_le(std.f64.to_bits(1.0))
+    b.push_u64_le(std.f64.to_bits(0.0))
+    // Tiepoint: (0,0,0) -> (0.0, 2.0, 0.0)
+    b.push_u64_le(std.f64.to_bits(0.0))
+    b.push_u64_le(std.f64.to_bits(0.0))
+    b.push_u64_le(std.f64.to_bits(0.0))
+    b.push_u64_le(std.f64.to_bits(0.0))
+    b.push_u64_le(std.f64.to_bits(2.0))
+    b.push_u64_le(std.f64.to_bits(0.0))
+    // GeoKeyDirectory: version=1,1,0, nkeys=1, key 1025 (GTRasterTypeGeoKey) = raster_type
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u16_le(0)
+    b.push_u16_le(1)
+    b.push_u16_le(1025)
+    b.push_u16_le(0)
+    b.push_u16_le(1)
+    b.push_u16_le(raster_type.to_u16())
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_spatially_varying_ntv2_bytes() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_ntv2_rec_u32(mut b, "NUM_OREC", 11)
+    push_ntv2_rec_u32(mut b, "NUM_SREC", 11)
+    push_ntv2_rec_u32(mut b, "NUM_FILE", 1)
+    push_ntv2_rec_str(mut b, "GS_TYPE ", "SECONDS ")
+    push_ntv2_rec_str(mut b, "VERSION ", "NTv2.0  ")
+    push_ntv2_rec_str(mut b, "SYSTEM_F", "SRC     ")
+    push_ntv2_rec_str(mut b, "SYSTEM_T", "WGS84   ")
+    push_ntv2_rec_f64(mut b, "MAJOR_F ", 6378137.0)
+    push_ntv2_rec_f64(mut b, "MINOR_F ", 6356752.314)
+    push_ntv2_rec_f64(mut b, "MAJOR_T ", 6378137.0)
+    push_ntv2_rec_f64(mut b, "MINOR_T ", 6356752.314)
+    push_ntv2_rec_str(mut b, "SUB_NAME", "VARYGRID")
+    push_ntv2_rec_str(mut b, "PARENT  ", "NONE    ")
+    push_ntv2_rec_str(mut b, "CREATED ", "20260101")
+    push_ntv2_rec_str(mut b, "UPDATED ", "20260101")
+    // lat in [0, 3600] sec (0..1 deg), lon_east in [0, 3600] sec => e_long_w = -3600, w_long_w = 0
+    push_ntv2_rec_f64(mut b, "S_LAT   ", 0.0)
+    push_ntv2_rec_f64(mut b, "N_LAT   ", 3600.0)
+    push_ntv2_rec_f64(mut b, "E_LONG  ", -3600.0)
+    push_ntv2_rec_f64(mut b, "W_LONG  ", 0.0)
+    push_ntv2_rec_f64(mut b, "LAT_INC ", 3600.0)
+    push_ntv2_rec_f64(mut b, "LONG_INC", 3600.0)
+    push_ntv2_rec_u32(mut b, "GS_COUNT", 4)
+    // NTv2 node order: south-to-north, east-to-west!
+    // (row=0, c_ntv2=0) => (lat=0, lon_east=1): dlat=1.0", dlon_west=-10.0" (dlon_east=+10.0")
+    // (row=0, c_ntv2=1) => (lat=0, lon_east=0): dlat=2.0", dlon_west=-20.0" (dlon_east=+20.0")
+    // (row=1, c_ntv2=0) => (lat=1, lon_east=1): dlat=3.0", dlon_west=-30.0" (dlon_east=+30.0")
+    // (row=1, c_ntv2=1) => (lat=1, lon_east=0): dlat=4.0", dlon_west=-40.0" (dlon_east=+40.0")
+    let nodes: [(f32, f32); 4] = [
+        (1.0f32, -10.0f32),
+        (2.0f32, -20.0f32),
+        (3.0f32, -30.0f32),
+        (4.0f32, -40.0f32),
+    ]
+    for n in nodes {
+        b.push_u32_le(std.f32.to_bits(n.0))
+        b.push_u32_le(std.f32.to_bits(n.1))
+        b.push_u32_le(0)
+        b.push_u32_le(0)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
 test "NTv2 (.gsb) and DEFLATE GeoTIFF (.tif) shift grids via MemFs and transform_3d_with_grids" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/grids")?
         std.sys.Fs.write("/grids/test.gsb", build_test_ntv2_bytes())?
         std.sys.Fs.write("/grids/geoid.tif", build_test_geoid_tiff_deflate())?
+        // Unrelated corrupt .tif in the same folder should be skipped by load_dir, not abort loading
+        std.sys.Fs.write("/grids/corrupt.tif", [0u8, 1u8, 2u8, 3u8])?
 
         let grids = terrio_crs.grid.load_dir("/grids")?
         assert grids.contains("test.gsb")
+        assert grids.contains("geoid.tif")
+        assert !grids.contains("corrupt.tif")
+
+        // Verify load_dir auto-detects 1-band GeoTIFF as GridKind.Vertical
+        let .Some(geoid_v) = grids.get_view("geoid.tif") else { assert false; return }
+        assert geoid_v.kind == .Vertical
 
         // Verify direct NTv2 forward + inverse round-trip
         let .Some(gv) = grids.get_view("test.gsb") else { assert false; return }
-        let g = gv.to_owned()
         let lam = terrio_crs.math.deg_to_rad(0.5)
         let phi = terrio_crs.math.deg_to_rad(0.5)
-        let .Some(shifted) = terrio_crs.grid.ShiftGrid.apply_horizontal(g, lam, phi, .Forward) else { assert false; return }
+        let .Some(shifted) = terrio_crs.grid.ShiftGrid.apply_horizontal(gv, lam, phi, .Forward) else { assert false; return }
         assert_near(terrio_crs.math.rad_to_deg(shifted.x), 0.502, 1e-6)
         assert_near(terrio_crs.math.rad_to_deg(shifted.y), 0.501, 1e-6)
-        let .Some(back) = terrio_crs.grid.ShiftGrid.apply_horizontal(g, shifted.x, shifted.y, .Inverse) else { assert false; return }
+        let .Some(back) = terrio_crs.grid.ShiftGrid.apply_horizontal(gv, shifted.x, shifted.y, .Inverse) else { assert false; return }
         assert_near(terrio_crs.math.rad_to_deg(back.x), 0.5, 1e-6)
         assert_near(terrio_crs.math.rad_to_deg(back.y), 0.5, 1e-6)
 
         // Verify DEFLATE GeoTIFF vertical geoid bilinear interpolation (center = 25.0 m)
-        let geoid = terrio_crs.grid.load_grid("/grids", "geoid.tif", .Vertical)?
+        let geoid = terrio_crs.grid.load_grid("/grids", "geoid.tif", .Some(.Vertical))?
         let .Some(z_fwd) = terrio_crs.grid.ShiftGrid.apply_vertical(geoid, lam, phi, 100.0, 1.0, .Forward) else { assert false; return }
         assert_near(z_fwd, 125.0, 1e-5)
         let .Some(z_inv) = terrio_crs.grid.ShiftGrid.apply_vertical(geoid, lam, phi, z_fwd, 1.0, .Inverse) else { assert false; return }
         assert_near(z_inv, 100.0, 1e-5)
 
-        // Verify end-to-end Transform.transform_3d_with_grids using a grid_ops step
+        // Verify end-to-end Transform.transform_3d_with_grids, stdin transform_lines_with_options, and transform_bounds_with_grids
         let .Some(gsteps) = terrio_crs.datum.parse_steps("hgridshift grids=test.gsb") else { assert false; return }
         let gop = terrio_crs.datum.DatumOp {
             name: "test-ntv2"
@@ -1867,7 +1978,90 @@ test "NTv2 (.gsb) and DEFLATE GeoTIFF (.tif) shift grids via MemFs and transform
         assert_near(pt.x, 0.502, 1e-6)
         assert_near(pt.y, 0.501, 1e-6)
         assert_near(pt.z, 10.0, 1e-6)
+
+        let line_out = transform_lines_with_options(tf, "0.5 0.5\n", .None, grids)?
+        assert line_out.starts_with("0.502 0.501")
+
+        let b_out = Transform.transform_bounds_with_grids(tf, terrio_crs.proj.Bounds2 { min_x: 0.2, min_y: 0.2, max_x: 0.8, max_y: 0.8 }, grids)?
+        assert_near(b_out.min_x, 0.202, 1e-6)
+        assert_near(b_out.min_y, 0.201, 1e-6)
+        assert_near(b_out.max_x, 0.802, 1e-6)
+        assert_near(b_out.max_y, 0.801, 1e-6)
     }
+}
+
+test "Tier 4 hardening: NTv2 node order, horizontal & PixelIsArea GeoTIFF, malformed inputs, ESRI grid_ops, projection edge cases" {
+    // 1. Spatially varying NTv2 grid verifies south-to-north and east-to-west reordering
+    let vary = terrio_crs.grid.ShiftGrid.parse_ntv2(build_spatially_varying_ntv2_bytes().view_of())?
+    let .Some(sw) = terrio_crs.grid.ShiftGrid.eval_horizontal(vary, terrio_crs.math.deg_to_rad(0.0), terrio_crs.math.deg_to_rad(0.0)) else { assert false; return }
+    assert_near(sw.x / terrio_crs.math.SEC_TO_RAD, 20.0, 1e-5)
+    assert_near(sw.y / terrio_crs.math.SEC_TO_RAD, 2.0, 1e-5)
+    let .Some(se) = terrio_crs.grid.ShiftGrid.eval_horizontal(vary, terrio_crs.math.deg_to_rad(1.0), terrio_crs.math.deg_to_rad(0.0)) else { assert false; return }
+    assert_near(se.x / terrio_crs.math.SEC_TO_RAD, 10.0, 1e-5)
+    assert_near(se.y / terrio_crs.math.SEC_TO_RAD, 1.0, 1e-5)
+    let .Some(nw) = terrio_crs.grid.ShiftGrid.eval_horizontal(vary, terrio_crs.math.deg_to_rad(0.0), terrio_crs.math.deg_to_rad(1.0)) else { assert false; return }
+    assert_near(nw.x / terrio_crs.math.SEC_TO_RAD, 40.0, 1e-5)
+    assert_near(nw.y / terrio_crs.math.SEC_TO_RAD, 4.0, 1e-5)
+    let .Some(ne) = terrio_crs.grid.ShiftGrid.eval_horizontal(vary, terrio_crs.math.deg_to_rad(1.0), terrio_crs.math.deg_to_rad(1.0)) else { assert false; return }
+    assert_near(ne.x / terrio_crs.math.SEC_TO_RAD, 30.0, 1e-5)
+    assert_near(ne.y / terrio_crs.math.SEC_TO_RAD, 3.0, 1e-5)
+
+    // 2. Horizontal 2-band GeoTIFF: band 0 = dlat (arcsec), band 1 = dlon (arcsec), PixelIsArea (1) shifts by (+dx/2, -dy/2)
+    // Tiepoint at (lon=0, lat=2), dx=1, dy=1, 2x2 => PixelIsArea centers are lon in {0.5, 1.5}, lat in {0.5, 1.5}
+    let hraw = std.bytes.Bytes.new()
+    // Top row (lat=1.5): (lon=0.5: dlat=1", dlon=2"), (lon=1.5: dlat=3", dlon=4")
+    // Bottom row (lat=0.5): (lon=0.5: dlat=5", dlon=6"), (lon=1.5: dlat=7", dlon=8")
+    let hvals: [f32; 8] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32]
+    for v in hvals {
+        hraw.push_u32_le(std.f32.to_bits(v))
+    }
+    let hraw_vec = std.bytes.Bytes.into_vec(move hraw)
+    let htif_area = build_custom_tiff(2, 2, 2, 1, 3, 1, 1, hraw_vec.view_of())
+    let hg = terrio_crs.grid.ShiftGrid.parse_geotiff(htif_area.view_of(), .Horizontal)?
+    // At (lon=0.5, lat=1.5) (top-left PixelIsArea center): dlon=2", dlat=1"
+    let .Some(hp) = terrio_crs.grid.ShiftGrid.eval_horizontal(hg, terrio_crs.math.deg_to_rad(0.5), terrio_crs.math.deg_to_rad(1.5)) else { assert false; return }
+    assert_near(hp.x / terrio_crs.math.SEC_TO_RAD, 2.0, 1e-5)
+    assert_near(hp.y / terrio_crs.math.SEC_TO_RAD, 1.0, 1e-5)
+    // Point at (lon=0.0, lat=2.0) is outside PixelIsArea center domain [0.5, 1.5]
+    assert terrio_crs.grid.ShiftGrid.eval_horizontal(hg, terrio_crs.math.deg_to_rad(0.0), terrio_crs.math.deg_to_rad(2.0)).is_none()
+
+    // 3. Negative tests: integer SampleFormat=1, Predictor=2, dimension overflow, DEFLATE bomb exceeding expected size
+    let bad_fmt = build_custom_tiff(2, 2, 2, 1, 1, 1, 2, hraw_vec.view_of())
+    assert (try terrio_crs.grid.ShiftGrid.parse_geotiff(bad_fmt.view_of(), .Horizontal)).is_err()
+    let bad_pred = build_custom_tiff(2, 2, 2, 1, 3, 2, 2, hraw_vec.view_of())
+    assert (try terrio_crs.grid.ShiftGrid.parse_geotiff(bad_pred.view_of(), .Horizontal)).is_err()
+    let bad_dim = build_custom_tiff(2_000_000_000, 2_000_000_000, 1, 1, 3, 1, 2, hraw_vec.view_of())
+    assert (try terrio_crs.grid.ShiftGrid.parse_geotiff(bad_dim.view_of(), .Vertical)).is_err()
+    // DEFLATE bomb: 2x2x1x4 = 16 bytes expected, but compressed strip expands to 64 bytes
+    let big_payload = Vec.filled(64u64, 0u8)
+    let big_comp = std.compress.deflate.deflate_zlib(big_payload.view_of())
+    let bad_bomb = build_custom_tiff(2, 2, 1, 8, 3, 1, 2, big_comp.view_of())
+    assert (try terrio_crs.grid.ShiftGrid.parse_geotiff(bad_bomb.view_of(), .Vertical)).is_err()
+    // Truncated NTv2
+    let short_ntv2: Vec<u8> = [0u8, 1u8, 2u8]
+    assert (try terrio_crs.grid.ShiftGrid.parse_ntv2(short_ntv2.view_of())).is_err()
+
+    // 4. ESRI CRS with grid-based datum ops populates grid_ops (e.g. ESRI:31492 Germany_Zone_2)
+    let esri_de = Crs.from_esri(31492)?
+    assert esri_de.grid_ops.len() > 0
+    let has_grid_step = false
+    for op in esri_de.grid_ops {
+        if op.has_grid {
+            has_grid_step = true
+        }
+    }
+    assert has_grid_step
+
+    // 5. Projection edge cases: tmerczoned +lon_0=-180 (zone 33), wintri |lat_1|=90 rejected, rotated_pole equality
+    let tf_tz_utm = Transform.from_specs("EPSG:4326", "+proj=tmerczoned +lon_0=-180 +width=6 +k=0.9996 +datum=WGS84")?
+    let p_tz_utm = Transform.transform_2d(tf_tz_utm, 15.0, 45.0)?
+    assert_near(p_tz_utm.x, 33_000_000.0, 1e-3)
+    assert (try Crs.from_proj("+proj=wintri +lat_1=90 +datum=WGS84")).is_err()
+    let rot_a = Crs.from_proj("+proj=ob_tran +o_proj=longlat +o_lat_p=39.25 +o_lon_p=0 +lon_0=18 +R=6371229")?
+    let rot_b = Crs.from_proj("+proj=ob_tran +o_proj=longlat +o_lat_p=45.0 +o_lon_p=0 +lon_0=18 +R=6371229")?
+    assert Crs.equivalent(rot_a, rot_a)
+    assert !Crs.equivalent(rot_a, rot_b)
+    assert !Crs.equivalent(rot_a, Crs.from_proj("+proj=longlat +R=6371229")?)
 }
 
 test "Crs.identify_epsg matches untagged PROJ and WKT CRSs to EPSG codes" {

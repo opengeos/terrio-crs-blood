@@ -97,6 +97,11 @@ pub fn lookup_esri(code: u32) -> Option<terrio_crs.epsg.SingleLookup> fails { te
             let _ = wanted.insert(id)
         }
     }
+    for tok in rec.grid_ids.split(",") {
+        if try_parse_u32(tok.trim()) is .Some(id) {
+            let _ = wanted.insert(id)
+        }
+    }
     let op_map: Map<u32, terrio_crs.datum.DatumOp> = Map.new()
     if wanted.len() > 0 {
         for line in text.lines() {
@@ -132,14 +137,30 @@ pub fn lookup_esri(code: u32) -> Option<terrio_crs.epsg.SingleLookup> fails { te
         }
     }
     let ops: Vec<terrio_crs.datum.DatumOp> = []
-    for tok in rec.op_ids.split(",") {
+    let grid_ops: Vec<terrio_crs.datum.DatumOp> = []
+    let grid_seen: Set<u32> = Set.new()
+    for tok in rec.grid_ids.split(",") {
         if try_parse_u32(tok.trim()) is .Some(id) {
             if op_map.get_view(id) is .Some(op) {
-                ops.push(op.to_owned())
+                let _ = grid_seen.insert(id)
+                grid_ops.push(op.to_owned())
             }
         }
     }
-    .Some(terrio_crs.epsg.SingleLookup { record: rec, ops, grid_ops: [], vertical: .None })
+    for tok in rec.op_ids.split(",") {
+        if try_parse_u32(tok.trim()) is .Some(id) {
+            if op_map.get_view(id) is .Some(op) {
+                if op.has_grid {
+                    if grid_seen.insert(id) {
+                        grid_ops.push(op.to_owned())
+                    }
+                } else {
+                    ops.push(op.to_owned())
+                }
+            }
+        }
+    }
+    .Some(terrio_crs.epsg.SingleLookup { record: rec, ops, grid_ops, vertical: .None })
 }
 
 /// An IAU 2015 planetary CRS record (Mars, Moon, Sun, Venus, etc.).

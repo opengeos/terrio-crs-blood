@@ -875,6 +875,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
             mk_projected(spec, ell, move .Vandg(v), move pp, lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "wintri" => {
+            // PROJ's CRS model (and GDAL, pyproj, and terrio-crs) defaults lat_1 to 0.0.
             let lat1_deg = param_f64(params, "lat_1")?
             let lat_1 = terrio_crs.math.deg_to_rad(lat1_deg ?? 0.0)
             let w = terrio_crs.proj.Wintri.new(lat_1)?
@@ -882,6 +883,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
             mk_projected(spec, ell, move .Wintri(w), move pp, lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "wink1" => {
+            // PROJ's CRS model (and GDAL, pyproj, and terrio-crs) defaults lat_ts to 0.0.
             let lat_ts_deg = param_f64(params, "lat_ts")?
             let lat_ts = terrio_crs.math.deg_to_rad(lat_ts_deg ?? 0.0)
             let w = terrio_crs.proj.Wink1 { cosphi1: std.f64.cos(lat_ts) }
@@ -889,6 +891,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
             mk_projected(spec, ell, move .Wink1(w), move pp, lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
         }
         "wink2" => {
+            // PROJ's CRS model (and GDAL, pyproj, and terrio-crs) defaults lat_1 to 0.0.
             let lat1_deg = param_f64(params, "lat_1")?
             let lat_1 = terrio_crs.math.deg_to_rad(lat1_deg ?? 0.0)
             let w = terrio_crs.proj.Wink2 { cosphi1: std.f64.cos(lat_1) }
@@ -1703,6 +1706,7 @@ priv fn try_grid_ops(
     cur: terrio_crs.datum.Vec3,
     epoch: Option<f64>,
     dir: terrio_crs.datum.Direction,
+    allow_ballpark: bool,
     grids: Map<str, terrio_crs.grid.ShiftGrid>,
 ) -> Option<terrio_crs.datum.Vec3> {
     if grids.len() == 0 || grid_ops.len() == 0 {
@@ -1712,6 +1716,9 @@ priv fn try_grid_ops(
     let lat_deg = terrio_crs.math.rad_to_deg(cur.y)
     for i in 0u64..grid_ops.len() {
         let op = grid_ops[i]
+        if !allow_ballpark && op.ballpark {
+            continue
+        }
         if terrio_crs.datum.DatumOp.contains(op, lon_deg, lat_deg) {
             if terrio_crs.datum.DatumOp.apply_with_grids(op, cur, epoch, dir, grids) is .Some(next) {
                 return .Some(next)
@@ -1741,12 +1748,12 @@ pub fn Transform.transform_3d_with_grids(
     let cur = crs_to_geodetic_rad(tf.src, x, y, z_in)?
 
     if !same_datum(tf.src, tf.dst) {
-        if try_grid_ops(tf.src.grid_ops, cur, epoch, .Forward, grids) is .Some(next) {
+        if try_grid_ops(tf.src.grid_ops, cur, epoch, .Forward, tf.allow_ballpark, grids) is .Some(next) {
             cur = next
         } else {
             cur = apply_datum_leg(tf.src, cur, epoch, false, tf.allow_ballpark)?
         }
-        if try_grid_ops(tf.dst.grid_ops, cur, epoch, .Inverse, grids) is .Some(next) {
+        if try_grid_ops(tf.dst.grid_ops, cur, epoch, .Inverse, tf.allow_ballpark, grids) is .Some(next) {
             cur = next
         } else {
             cur = apply_datum_leg(tf.dst, cur, epoch, true, tf.allow_ballpark)?
@@ -1762,6 +1769,12 @@ pub fn Transform.transform_3d_with_grids(
     }
 }
 
+priv fn line_has_proj_method(line: str, method: str) -> bool {
+    let tag = "+proj=$method"
+    let tag_sp = "$tag "
+    line.contains(tag_sp) || line.ends_with(tag)
+}
+
 /// Identify the closest matching EPSG code in `cat` for an untagged CRS (e.g. from WKT or PROJ4).
 pub fn Crs.identify_epsg(cat: terrio_crs.epsg.EpsgCatalog, c: Crs) -> Option<u32> {
     if c.epsg is .Some(code) {
@@ -1774,13 +1787,12 @@ pub fn Crs.identify_epsg(cat: terrio_crs.epsg.EpsgCatalog, c: Crs) -> Option<u32
     } else {
         terrio_crs.proj.Projection.method_name(c.proj)
     }
-    let tag_primary = "+proj=$want_method"
     let check_utm = want_method == "tmerc"
     let keys = cat.crs_lines.keys_view()
     for code in keys {
         let .Some(line_view) = cat.crs_lines.get_view(code) else { continue }
         let line = line_view.to_owned()
-        let matches_method = line.contains(tag_primary) || (check_utm && line.contains("+proj=utm"))
+        let matches_method = line_has_proj_method(line, want_method) || (check_utm && line_has_proj_method(line, "utm"))
         if !matches_method {
             continue
         }
@@ -1822,6 +1834,15 @@ pub fn Transform.transform_bounds(tf: Transform, b: terrio_crs.proj.Bounds2) -> 
     Transform.transform_bounds_densified(tf, b, 21)?
 }
 
+/// Transform a 2D bounding box with 21 interior points per edge using loaded shift `grids`.
+pub fn Transform.transform_bounds_with_grids(
+    tf: Transform,
+    b: terrio_crs.proj.Bounds2,
+    grids: Map<str, terrio_crs.grid.ShiftGrid>,
+) -> terrio_crs.proj.Bounds2 fails { terrio_crs.proj.CrsError } {
+    transform_bounds_inner(tf, b, 21, grids)?
+}
+
 /// Transform a 2D bounding box with `densify` interior points per edge.
 /// Edge sample points that fail to transform or produce non-finite coordinates are skipped
 /// (matching GDAL / `terrio-crs`), failing only when no sampled point succeeds.
@@ -1830,6 +1851,28 @@ pub fn Transform.transform_bounds_densified(
     tf: Transform,
     b: terrio_crs.proj.Bounds2,
     densify: u64,
+) -> terrio_crs.proj.Bounds2 fails { terrio_crs.proj.CrsError } {
+    transform_bounds_inner(tf, b, densify, Map.new())?
+}
+
+priv fn transform_bounds_pt(
+    tf: Transform,
+    x: f64,
+    y: f64,
+    grids: Map<str, terrio_crs.grid.ShiftGrid>,
+) -> terrio_crs.proj.Point2 fails { terrio_crs.proj.CrsError } {
+    if grids.len() > 0 {
+        let p = Transform.transform_3d_with_grids(tf, x, y, 0.0, .None, grids)?
+        return terrio_crs.proj.Point2 { x: p.x, y: p.y }
+    }
+    Transform.transform_2d(tf, x, y)?
+}
+
+priv fn transform_bounds_inner(
+    tf: Transform,
+    b: terrio_crs.proj.Bounds2,
+    densify: u64,
+    grids: Map<str, terrio_crs.grid.ShiftGrid>,
 ) -> terrio_crs.proj.Bounds2 fails { terrio_crs.proj.CrsError } {
     if densify > 65_536 {
         fail terrio_crs.proj.CrsError { message: "densify count must not exceed 65536 interior points per edge" }
@@ -1861,7 +1904,7 @@ pub fn Transform.transform_bounds_densified(
         ]
         for edge in 0u64..4 {
             let pt = edge_pts[edge]
-            let res = try Transform.transform_2d(tf, pt.x, pt.y)
+            let res = try transform_bounds_pt(tf, pt.x, pt.y, grids)
             match res {
                 .Ok(tp) => {
                     if std.f64.is_finite(tp.x) && std.f64.is_finite(tp.y) {
@@ -1914,10 +1957,10 @@ pub fn Transform.transform_bounds_densified(
             let pole_lat = poles[pi]
             let px = if dst_swap { pole_lat } else { 0.0 }
             let py = if dst_swap { 0.0 } else { pole_lat }
-            let r = try Transform.transform_2d(rev, px, py)
+            let r = try transform_bounds_pt(rev, px, py, grids)
             if r is .Ok(sp) {
                 if sp.x > b.min_x && sp.x < b.max_x && sp.y > b.min_y && sp.y < b.max_y {
-                    let check_back = try Transform.transform_2d(tf, sp.x, sp.y)
+                    let check_back = try transform_bounds_pt(tf, sp.x, sp.y, grids)
                     if check_back is .Ok(bp) {
                         let back_lat = if dst_swap { bp.x } else { bp.y }
                         if std.f64.abs(back_lat - pole_lat) < 1e-6 {

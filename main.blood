@@ -150,10 +150,16 @@ priv fn parse_coord_arg(s: str, label: str) -> f64 fails { terrio_crs.proj.CrsEr
 
 /// Transform whitespace-separated `x y [z]` coordinate lines using `tf`.
 pub fn transform_lines(tf: Transform, input: str) -> str fails { terrio_crs.proj.CrsError } {
-    transform_lines_with_epoch(tf, input, .None)?
+    transform_lines_with_options(tf, input, .None, Map.new())?
 }
 
-priv fn transform_lines_with_epoch(tf: Transform, input: str, epoch_opt: Option<f64>) -> str fails { terrio_crs.proj.CrsError } {
+/// Transform whitespace-separated `x y [z]` coordinate lines using `tf`, optional `epoch_opt`, and loaded shift `grids`.
+pub fn transform_lines_with_options(
+    tf: Transform,
+    input: str,
+    epoch_opt: Option<f64>,
+    grids: Map<str, terrio_crs.grid.ShiftGrid>,
+) -> str fails { terrio_crs.proj.CrsError } {
     let out = ""
     let lines = input.lines()
     for raw in lines {
@@ -178,7 +184,7 @@ priv fn transform_lines_with_epoch(tf: Transform, input: str, epoch_opt: Option<
         } else {
             .None
         }
-        out.push(format_point_line(tf, x, y, z_opt, epoch_opt, Map.new())?)
+        out.push(format_point_line(tf, x, y, z_opt, epoch_opt, grids)?)
     }
     out
 }
@@ -407,8 +413,8 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             }
         }
         let result = try {
-            if epoch_opt.is_some() {
-                transform_lines_with_epoch(tf, stdin_text, epoch_opt)?
+            if epoch_opt.is_some() || grids.len() > 0 {
+                transform_lines_with_options(tf, stdin_text, epoch_opt, grids)?
             } else {
                 transform_lines(tf, stdin_text)?
             }
@@ -430,7 +436,11 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             let min_y = parse_coord_arg(clean_args[5], "min_y")?
             let max_x = parse_coord_arg(clean_args[6], "max_x")?
             let max_y = parse_coord_arg(clean_args[7], "max_y")?
-            let out_b = Transform.transform_bounds(tf, terrio_crs.proj.Bounds2 { min_x, min_y, max_x, max_y })?
+            let out_b = if grids.len() > 0 {
+                Transform.transform_bounds_with_grids(tf, terrio_crs.proj.Bounds2 { min_x, min_y, max_x, max_y }, grids)?
+            } else {
+                Transform.transform_bounds(tf, terrio_crs.proj.Bounds2 { min_x, min_y, max_x, max_y })?
+            }
             let s0 = fmt_coord(out_b.min_x, tf.dst.is_geographic)
             let s1 = fmt_coord(out_b.min_y, tf.dst.is_geographic)
             let s2 = fmt_coord(out_b.max_x, tf.dst.is_geographic)
