@@ -1981,6 +1981,11 @@ test "NTv2 (.gsb) and DEFLATE GeoTIFF (.tif) shift grids via MemFs and transform
         assert_near(pt.y, 0.501, 1e-6)
         assert_near(pt.z, 10.0, 1e-6)
 
+        // Wrapped longitude (360.5 deg == 0.5 deg) normalizes before grid lookup
+        let pt_wrap = Transform.transform_3d_with_grids(tf, 360.5, 0.5, 10.0, .None, grids)?
+        assert_near(pt_wrap.x, 0.502, 1e-6)
+        assert_near(pt_wrap.y, 0.501, 1e-6)
+
         let line_out = transform_lines_with_options(tf, "0.5 0.5\n", .None, grids)?
         assert line_out.starts_with("0.502 0.501")
 

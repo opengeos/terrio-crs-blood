@@ -1716,8 +1716,9 @@ priv fn try_grid_ops(
     if grids.len() == 0 || grid_ops.len() == 0 {
         return .None
     }
-    let lon_deg = terrio_crs.math.rad_to_deg(terrio_crs.math.adjlon(cur.x))
-    let lat_deg = terrio_crs.math.rad_to_deg(cur.y)
+    let cur_norm = terrio_crs.datum.Vec3 { x: terrio_crs.math.adjlon(cur.x), y: cur.y, z: cur.z }
+    let lon_deg = terrio_crs.math.rad_to_deg(cur_norm.x)
+    let lat_deg = terrio_crs.math.rad_to_deg(cur_norm.y)
     let best_onshore: Option<terrio_crs.datum.Vec3> = .None
     let best_onshore_score = std.f64.INFINITY
     let best_offshore: Option<terrio_crs.datum.Vec3> = .None
@@ -1735,7 +1736,7 @@ priv fn try_grid_ops(
             if sc >= best_onshore_score {
                 continue
             }
-            if terrio_crs.datum.DatumOp.apply_with_grids(op, cur, epoch, dir, grids) is .Some(next) {
+            if terrio_crs.datum.DatumOp.apply_with_grids(op, cur_norm, epoch, dir, grids) is .Some(next) {
                 best_onshore_score = sc
                 best_onshore = .Some(next)
             }
@@ -1743,7 +1744,7 @@ priv fn try_grid_ops(
             if best_onshore.is_some() || sc >= best_offshore_score {
                 continue
             }
-            if terrio_crs.datum.DatumOp.apply_with_grids(op, cur, epoch, dir, grids) is .Some(next) {
+            if terrio_crs.datum.DatumOp.apply_with_grids(op, cur_norm, epoch, dir, grids) is .Some(next) {
                 best_offshore_score = sc
                 best_offshore = .Some(next)
             }
