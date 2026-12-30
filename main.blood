@@ -12,6 +12,11 @@ priv fn usage_text() -> str {
       terrio-crs <SRC> --to <DST> --bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>
       terrio-crs <SRC> --to <DST>              (reads `x y [z]` lines from stdin)
       terrio-crs --info <CRS>                  (inspect a CRS definition)
+      terrio-crs --to-wkt1 <CRS>               (export CRS as WKT1)
+      terrio-crs --to-wkt2 <CRS>               (export CRS as WKT2:2019)
+      terrio-crs --to-projjson <CRS>           (export CRS as PROJJSON v0.7)
+      terrio-crs --to-proj <CRS>               (export CRS as PROJ4 string)
+      terrio-crs --to-geokeys <CRS>            (export CRS as GeoTIFF GeoKeys)
       terrio-crs --catalog-stats               (show embedded EPSG catalog size)
       terrio-crs --list                        (list supported +proj= methods)
       terrio-crs --help
@@ -190,21 +195,38 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
         }
         return write_stdout(stats)
     }
-    if first == "--info" {
+    if first == "--info" || first == "--to-wkt1" || first == "--to-wkt2" || first == "--to-projjson" || first == "--to-proj" || first == "--to-geokeys" {
         if args.len() != 2 {
-            std.sys.Stdio.eprintln("error: --info requires a CRS specification")
+            std.sys.Stdio.eprintln("error: $first requires a CRS specification")
             return 2
         }
-        let info = try {
+        let out_str = try {
             let c = Crs.parse(args[1])?
-            format_crs_info(c)
+            match first {
+                "--to-wkt1" => "${Crs.to_wkt1(c)}\n"
+                "--to-wkt2" => "${Crs.to_wkt2(c)}\n"
+                "--to-projjson" => "${Crs.to_projjson(c)}\n"
+                "--to-proj" => "${Crs.to_proj4(c)}\n"
+                "--to-geokeys" => {
+                    let gk = terrio_crs.geokeys.to_geokeys(c)
+                    let rt = terrio_crs.geokeys.from_geokeys(gk.directory.view_of(), gk.doubles.view_of(), gk.ascii)?
+                    let s = "GeoKeyDirectory (${gk.directory.len()} shorts): "
+                    for i in 0u64..gk.directory.len() {
+                        if i > 0 { s.push(",") }
+                        std.text.push_u64(mut s, gk.directory[i].to_u64())
+                    }
+                    s.push("\nRound-trip: ${rt.name}\n")
+                    s
+                }
+                _ => format_crs_info(c)
+            }
         } catch {
             terrio_crs.proj.CrsError { message } => {
                 std.sys.Stdio.eprintln("error: $message")
                 return 1
             }
         }
-        return write_stdout(info)
+        return write_stdout(out_str)
     }
     let always_xy = true
     let epoch_opt: Option<f64> = .None

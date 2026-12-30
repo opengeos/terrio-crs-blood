@@ -443,3 +443,80 @@ test "15-parameter time-dependent Helmert pipeline varies with epoch" {
     let .Some(back) = terrio_crs.datum.DatumOp.apply(op, p2020, .Some(2020.0), true) else { assert false; return }
     assert_near(back.z, 0.0, 1e-6)
 }
+
+test "WKT1 parsing (parameter-only and authority) and round-trip" {
+    // Parameter-only WKT1 (no AUTHORITY tag) for Conus Albers
+    let wkt1_aea = """
+    PROJCS["Custom Albers",GEOGCS["GRS 1980",DATUM["GRS_1980",SPHEROID["GRS 1980",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Albers_Conic_Equal_Area"],PARAMETER["standard_parallel_1",29.5],PARAMETER["standard_parallel_2",45.5],PARAMETER["latitude_of_center",23],PARAMETER["longitude_of_center",-96],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]
+    """
+    let c = Crs.parse(wkt1_aea)?
+    let wgs = Crs.from_epsg(4326)?
+    let p = Transform.transform_2d(Transform.new(wgs, c), -96.0, 39.0)?
+    assert_near(p.x, 0.0, 1e-6)
+    assert_near(p.y, 1774910.1136462037, 1e-4)
+
+    // Export WKT1 for Lambert-93 and round-trip
+    let l93 = Crs.from_epsg(2154)?
+    let w1 = Crs.to_wkt1(l93)
+    assert w1.starts_with("PROJCS[")
+    let rt = Crs.parse(w1)?
+    assert Crs.equivalent(l93, rt)
+}
+
+test "WKT2:2019 parsing and round-trip" {
+    let wkt2_lcc = """
+    PROJCRS["Custom LCC",BASEGEOGCRS["GRS 80",DATUM["GRS 80",ELLIPSOID["GRS 1980",6378137,298.257222101,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],CONVERSION["LCC",METHOD["Lambert Conic Conformal (2SP)"],PARAMETER["Latitude of false origin",46.5,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["Longitude of false origin",3,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["Latitude of 1st standard parallel",49,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["Latitude of 2nd standard parallel",44,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["Easting at false origin",700000,LENGTHUNIT["metre",1]],PARAMETER["Northing at false origin",6600000,LENGTHUNIT["metre",1]]],CS[Cartesian,2],AXIS["easting",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["northing",north,ORDER[2],LENGTHUNIT["metre",1]]]
+    """
+    let c = Crs.parse(wkt2_lcc)?
+    let wgs = Crs.from_epsg(4326)?
+    let p = Transform.transform_2d(Transform.new(wgs, c), 2.3522, 48.8566)?
+    assert_near(p.x, 652469.0227091359, 1e-4)
+    assert_near(p.y, 6862035.259420079, 1e-4)
+
+    let l93 = Crs.from_epsg(2154)?
+    let w2 = Crs.to_wkt2(l93)
+    assert w2.starts_with("PROJCRS[")
+    let rt = Crs.parse(w2)?
+    assert Crs.equivalent(l93, rt)
+}
+
+test "PROJJSON parsing, export, and PROJ4 export round-trip" {
+    let pj = """
+    {"type":"ProjectedCRS","name":"Custom UTM 10N","base_crs":{"name":"WGS 84","datum":{"name":"WGS 84","ellipsoid":{"semi_major_axis":6378137,"inverse_flattening":298.257223563}}},"conversion":{"name":"UTM 10N","method":{"name":"Transverse Mercator"},"parameters":[{"name":"Latitude of natural origin","value":0},{"name":"Longitude of natural origin","value":-123},{"name":"Scale factor at natural origin","value":0.9996},{"name":"False easting","value":500000},{"name":"False northing","value":0}]}}
+    """
+    let c = Crs.parse(pj)?
+    let utm10 = Crs.from_epsg(32610)?
+    assert Crs.equivalent(c, utm10)
+
+    let exported = Crs.to_projjson(utm10)
+    assert exported.contains("\"ProjectedCRS\"")
+    let rt = Crs.parse(exported)?
+    assert Crs.equivalent(utm10, rt)
+
+    let p4 = Crs.to_proj4(utm10)
+    let rt4 = Crs.parse(p4)?
+    assert Crs.equivalent(utm10, rt4)
+}
+
+test "GeoTIFF GeoKeys decode (standard & custom) and encode round-trip" {
+    // Standard EPSG:32610 GeoKeyDirectory
+    let utm10 = Crs.from_epsg(32610)?
+    let gk = terrio_crs.geokeys.to_geokeys(utm10)
+    let rt = terrio_crs.geokeys.from_geokeys(gk.directory.view_of(), gk.doubles.view_of(), gk.ascii)?
+    assert Crs.equivalent(utm10, rt)
+
+    // Custom user-defined Transverse Mercator (3072=32767, 3075=1, lon_0=-123, k_0=0.9996, x_0=500000)
+    let custom_dir: Vec<u16> = [
+        1, 1, 0, 7,
+        1024, 0, 1, 1,
+        2048, 0, 1, 4326,
+        3072, 0, 1, 32767,
+        3075, 0, 1, 1,
+        3080, 34736, 1, 0,
+        3082, 34736, 1, 1,
+        3092, 34736, 1, 2,
+    ]
+    let custom_dbl: Vec<f64> = [-123.0, 500000.0, 0.9996]
+    let custom_crs = terrio_crs.geokeys.from_geokeys(custom_dir.view_of(), custom_dbl.view_of(), "")?
+    assert Crs.equivalent(custom_crs, utm10)
+}

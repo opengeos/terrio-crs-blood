@@ -18,6 +18,7 @@ pub struct VerticalSpec {
 pub struct Crs {
     pub name: str
     pub epsg: Option<u32>
+    pub proj_spec: str
     pub datum_code: u32
     pub geog_code: u32
     pub ell: terrio_crs.math.Ell
@@ -282,6 +283,7 @@ priv fn mk_projected(
     Crs {
         name: spec.clone()
         epsg: .None
+        proj_spec: spec.clone()
         datum_code: 0
         geog_code: 0
         ell
@@ -347,6 +349,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
         "longlat" | "latlong" => Crs {
             name: spec.clone()
             epsg: .None
+            proj_spec: spec.clone()
             datum_code: 0
             geog_code: 0
             ell
@@ -372,6 +375,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
         "geocent" => Crs {
             name: spec.clone()
             epsg: .None
+            proj_spec: spec.clone()
             datum_code: 0
             geog_code: 0
             ell
@@ -712,14 +716,31 @@ pub fn Crs.parse_with_catalog(cat: terrio_crs.epsg.EpsgCatalog, raw: str) -> Crs
     }
 }
 
-/// Parse a CRS specification: `EPSG:<code>`, common aliases (`WGS84`, `NAD83`, `ETRS89`, `WEB_MERCATOR`), or a `+proj=...` string.
+/// Parse a CRS specification: `EPSG:<code>`, common aliases (`WGS84`, `NAD83`, `ETRS89`, `WEB_MERCATOR`),
+/// `+proj=...` strings, WKT1/WKT2, or PROJJSON.
 pub fn Crs.parse(raw: str) -> Crs fails { terrio_crs.proj.CrsError } {
     let s = raw.trim()
     if s.is_empty() {
         fail terrio_crs.proj.CrsError { message: "empty CRS specification" }
     }
+    if s.starts_with("{") {
+        return terrio_crs.projjson.parse_projjson(s)?
+    }
     if s.starts_with("+") {
         return Crs.from_proj(s)?
+    }
+    let upper = std.text.ascii_upper_str(s)
+    if upper.starts_with("PROJCS[")
+        || upper.starts_with("GEOGCS[")
+        || upper.starts_with("GEOCCS[")
+        || upper.starts_with("COMPD_CS[")
+        || upper.starts_with("PROJCRS[")
+        || upper.starts_with("GEOGCRS[")
+        || upper.starts_with("GEODCRS[")
+        || upper.starts_with("COMPOUNDCRS[")
+        || upper.starts_with("BOUNDCRS[")
+    {
+        return terrio_crs.wkt.parse_wkt(s)?
     }
     let lower = std.text.ascii_lower_str(s)
     if lower.starts_with("epsg:") {
@@ -742,8 +763,28 @@ pub fn Crs.parse(raw: str) -> Crs fails { terrio_crs.proj.CrsError } {
         "etrs89" => Crs.from_epsg(4258)?
         "nad27" => Crs.from_epsg(4267)?
         "web_mercator" | "webmercator" => Crs.from_epsg(3857)?
-        _ => fail terrio_crs.proj.CrsError { message: "unrecognized CRS specification: $s (expected EPSG:<code> or +proj=...)" }
+        _ => fail terrio_crs.proj.CrsError { message: "unrecognized CRS specification: $s (expected EPSG:<code>, +proj=..., WKT, or PROJJSON)" }
     }
+}
+
+/// Export this CRS as a PROJ4 string.
+pub fn Crs.to_proj4(c: Crs) -> str {
+    terrio_crs.wkt.to_proj4(c)
+}
+
+/// Export this CRS as OGC WKT1.
+pub fn Crs.to_wkt1(c: Crs) -> str {
+    terrio_crs.wkt.to_wkt1(c)
+}
+
+/// Export this CRS as ISO 19162:2019 WKT2.
+pub fn Crs.to_wkt2(c: Crs) -> str {
+    terrio_crs.wkt.to_wkt2(c)
+}
+
+/// Export this CRS as PROJJSON v0.7.
+pub fn Crs.to_projjson(c: Crs) -> str {
+    terrio_crs.projjson.to_projjson(c)
 }
 
 /// Whether this CRS has North/East (e.g. latitude-first) authority axis order.
