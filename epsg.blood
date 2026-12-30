@@ -1,0 +1,364 @@
+// Embedded EPSG catalog loader and lookup (8,545 CRSs, 5,518 datum ops, 309 verticals, 585 compounds).
+// Decompresses the embedded zstd payload via Blood's `std.compress.zstd`.
+
+namespace terrio_crs.epsg
+
+/// Raw EPSG CRS record from the embedded catalog.
+pub struct EpsgRecord {
+    pub code: u32
+    pub name: str
+    pub datum: u32
+    pub geog: u32
+    pub op_ids: str
+    pub grid_ids: str
+    pub dynamic: bool
+    pub three_d: bool
+    pub area: Option<[f64; 4]>
+    pub proj: str
+}
+
+/// Raw EPSG vertical CRS record.
+pub struct VerticalRecord {
+    pub code: u32
+    pub name: str
+    pub datum: u32
+    pub to_meter: f64
+    pub down: bool
+}
+
+/// Raw EPSG compound CRS record.
+pub struct CompoundRecord {
+    pub code: u32
+    pub name: str
+    pub horizontal: u32
+    pub vertical: u32
+    pub area: Option<[f64; 4]>
+}
+
+/// Decompressed EPSG catalog indexed by code for fast repeated lookups.
+pub struct EpsgCatalog {
+    pub crs_lines: Map<u32, str>
+    pub op_lines: Map<u32, str>
+    pub vert_lines: Map<u32, str>
+    pub comp_lines: Map<u32, str>
+}
+
+priv fn try_parse_u32(s: str) -> Option<u32> {
+    let r: Option<u32> = try std.num.parse_u32(s)
+    r
+}
+
+priv fn decompress_table_text() -> str fails { terrio_crs.proj.CrsError } {
+    let raw_zst = std.enc.base64_decode_vec(std.bytes.of_str(EPSG_ZST_B64).view_of(), .Standard) catch {
+        std.Malformed { .. } => fail terrio_crs.proj.CrsError { message: "corrupt embedded EPSG base64 payload" }
+    }
+    let decoded = std.compress.zstd.decompress(raw_zst.view_of(), EPSG_UNCOMPRESSED_MAX) catch {
+        e => fail terrio_crs.proj.CrsError { message: "failed to decompress embedded EPSG zstd catalog: $e" }
+    }
+    std.text.from_utf8(decoded) catch {
+        std.Malformed { .. } => fail terrio_crs.proj.CrsError { message: "embedded EPSG catalog is not valid UTF-8" }
+    }
+}
+
+priv fn parse_bounds4(s: str) -> Option<[f64; 4]> {
+    if s.is_empty() {
+        return .None
+    }
+    let parts = s.split(",")
+    if parts.len() != 4 {
+        return .None
+    }
+    let .Ok(w) = try std.num.parse_f64(parts[0]) else { return .None }
+    let .Ok(so) = try std.num.parse_f64(parts[1]) else { return .None }
+    let .Ok(e) = try std.num.parse_f64(parts[2]) else { return .None }
+    let .Ok(n) = try std.num.parse_f64(parts[3]) else { return .None }
+    .Some([w, so, e, n])
+}
+
+priv fn parse_op_line(line: str) -> Option<terrio_crs.datum.DatumOp> {
+    // Format: O \t id \t bounds \t accuracy \t flags \t steps \t name
+    let parts = line.split("\t")
+    if parts.len() < 7 {
+        return .None
+    }
+    let .Some(bounds) = parse_bounds4(parts[2]) else { return .None }
+    let accuracy = (try std.num.parse_f64(parts[3])).ok() ?? -1.0
+    let flags = parts[4]
+    let .Some(steps) = terrio_crs.datum.parse_steps(parts[5]) else { return .None }
+    let has_grid = false
+    for st in steps {
+        if st is .GridPending { .. } {
+            has_grid = true
+        }
+    }
+    .Some(terrio_crs.datum.DatumOp {
+        name: parts[6].clone()
+        bounds
+        accuracy
+        offshore: flags.contains("o")
+        ballpark: flags.contains("b")
+        keeps_height: flags.contains("z")
+        has_grid
+        steps
+    })
+}
+
+priv fn parse_crs_line(code: u32, line: str) -> Option<EpsgRecord> {
+    // Format: C \t code \t name \t datum \t geog \t op_ids \t grid_ids \t flags \t area \t proj
+    let parts = line.split("\t")
+    if parts.len() < 10 {
+        return .None
+    }
+    let datum = try_parse_u32(parts[3]) ?? 0
+    let geog = try_parse_u32(parts[4]) ?? 0
+    let flags = parts[7]
+    .Some(EpsgRecord {
+        code
+        name: parts[2].clone()
+        datum
+        geog
+        op_ids: parts[5].clone()
+        grid_ids: parts[6].clone()
+        dynamic: flags.contains("d")
+        three_d: flags.contains("3")
+        area: parse_bounds4(parts[8])
+        proj: parts[9].clone()
+    })
+}
+
+priv fn parse_vert_line(code: u32, line: str) -> Option<VerticalRecord> {
+    // Format: V \t code \t name \t datum \t to_meter \t down
+    let parts = line.split("\t")
+    if parts.len() < 6 {
+        return .None
+    }
+    let datum = try_parse_u32(parts[3]) ?? 0
+    let to_meter = (try std.num.parse_f64(parts[4])).ok() ?? 1.0
+    let down = parts[5] == "1"
+    .Some(VerticalRecord {
+        code
+        name: parts[2].clone()
+        datum
+        to_meter
+        down
+    })
+}
+
+priv fn parse_comp_line(code: u32, line: str) -> Option<CompoundRecord> {
+    // Format: K \t code \t name \t horizontal \t vertical \t area
+    let parts = line.split("\t")
+    if parts.len() < 6 {
+        return .None
+    }
+    let .Some(horizontal) = try_parse_u32(parts[3]) else { return .None }
+    let .Some(vertical) = try_parse_u32(parts[4]) else { return .None }
+    .Some(CompoundRecord {
+        code
+        name: parts[2].clone()
+        horizontal
+        vertical
+        area: parse_bounds4(parts[5])
+    })
+}
+
+/// Load and index the full embedded EPSG catalog once for repeated lookups.
+pub fn EpsgCatalog.load() -> EpsgCatalog fails { terrio_crs.proj.CrsError } {
+    let text = decompress_table_text()?
+    let crs_lines: Map<u32, str> = Map.new()
+    let op_lines: Map<u32, str> = Map.new()
+    let vert_lines: Map<u32, str> = Map.new()
+    let comp_lines: Map<u32, str> = Map.new()
+    for line in text.lines() {
+        if line.len() < 3 {
+            continue
+        }
+        let kind = line.byte(0)
+        if line.byte(1) != '\t' {
+            continue
+        }
+        let tab2 = match try line.find_from("\t", 2) {
+            .Ok(pos) => pos
+            .Err(_) => continue
+        }
+        let key_view: view str = line[2..tab2]
+        let .Some(code) = try_parse_u32(key_view.to_owned()) else { continue }
+        if kind == 'C' {
+            crs_lines.insert(code, line.clone())
+        } else if kind == 'O' {
+            op_lines.insert(code, line.clone())
+        } else if kind == 'V' {
+            vert_lines.insert(code, line.clone())
+        } else if kind == 'K' {
+            comp_lines.insert(code, line.clone())
+        }
+    }
+    EpsgCatalog { crs_lines, op_lines, vert_lines, comp_lines }
+}
+
+pub fn EpsgCatalog.crs_count(cat: EpsgCatalog) -> u64 {
+    cat.crs_lines.len()
+}
+
+pub fn EpsgCatalog.op_count(cat: EpsgCatalog) -> u64 {
+    cat.op_lines.len()
+}
+
+pub fn EpsgCatalog.compound_count(cat: EpsgCatalog) -> u64 {
+    cat.comp_lines.len()
+}
+
+pub fn EpsgCatalog.lookup_crs(cat: EpsgCatalog, code: u32) -> Option<EpsgRecord> {
+    let .Some(line) = cat.crs_lines.get_view(code) else { return .None }
+    parse_crs_line(code, line.to_owned())
+}
+
+pub fn EpsgCatalog.lookup_vertical(cat: EpsgCatalog, code: u32) -> Option<VerticalRecord> {
+    let .Some(line) = cat.vert_lines.get_view(code) else { return .None }
+    parse_vert_line(code, line.to_owned())
+}
+
+pub fn EpsgCatalog.lookup_compound(cat: EpsgCatalog, code: u32) -> Option<CompoundRecord> {
+    let .Some(line) = cat.comp_lines.get_view(code) else { return .None }
+    parse_comp_line(code, line.to_owned())
+}
+
+pub fn EpsgCatalog.resolve_ops(cat: EpsgCatalog, ids_csv: str) -> Vec<terrio_crs.datum.DatumOp> {
+    let out: Vec<terrio_crs.datum.DatumOp> = []
+    if ids_csv.is_empty() {
+        return out
+    }
+    for tok in ids_csv.split(",") {
+        let t = tok.trim()
+        if t.is_empty() {
+            continue
+        }
+        let .Some(id) = try_parse_u32(t) else { continue }
+        if cat.op_lines.get_view(id) is .Some(op_line) {
+            if parse_op_line(op_line.to_owned()) is .Some(op) {
+                out.push(move op)
+            }
+        }
+    }
+    out
+}
+
+/// Result of a single-code EPSG lookup without retaining the whole catalog map.
+pub struct SingleLookup {
+    pub record: EpsgRecord
+    pub ops: Vec<terrio_crs.datum.DatumOp>
+    pub grid_ops: Vec<terrio_crs.datum.DatumOp>
+    pub vertical: Option<VerticalRecord>
+}
+
+priv fn collect_id_set(ids_csv: str, mut wanted: Set<u32>) {
+    if ids_csv.is_empty() {
+        return
+    }
+    for tok in ids_csv.split(",") {
+        let t = tok.trim()
+        if !t.is_empty() {
+            if try_parse_u32(t) is .Some(id) {
+                let _ = wanted.insert(id)
+            }
+        }
+    }
+}
+
+/// Fast single-code lookup directly from the decompressed EPSG stream.
+/// Supports both regular CRSs (`C`) and compound CRSs (`K` = horizontal `C` + vertical `V`).
+pub fn lookup_single(code: u32) -> Option<SingleLookup> fails { terrio_crs.proj.CrsError } {
+    let text = decompress_table_text()?
+    let c_prefix = "C\t$code\t"
+    let k_prefix = "K\t$code\t"
+    let found_c: Option<EpsgRecord> = .None
+    let found_k: Option<CompoundRecord> = .None
+
+    for line in text.lines() {
+        if line.starts_with(c_prefix) {
+            found_c = parse_crs_line(code, line)
+            break
+        }
+        if line.starts_with(k_prefix) {
+            found_k = parse_comp_line(code, line)
+            break
+        }
+    }
+
+    let vert_rec: Option<VerticalRecord> = .None
+    if found_k is .Some(comp) {
+        let h_prefix = "C\t${comp.horizontal}\t"
+        let v_prefix = "V\t${comp.vertical}\t"
+        for line in text.lines() {
+            if found_c.is_none() && line.starts_with(h_prefix) {
+                if parse_crs_line(comp.horizontal, line) is .Some(hr) {
+                    found_c = .Some(EpsgRecord {
+                        code
+                        name: comp.name.clone()
+                        datum: hr.datum
+                        geog: hr.geog
+                        op_ids: hr.op_ids
+                        grid_ids: hr.grid_ids
+                        dynamic: hr.dynamic
+                        three_d: hr.three_d
+                        area: if comp.area.is_some() { comp.area } else { hr.area }
+                        proj: hr.proj
+                    })
+                }
+            } else if vert_rec.is_none() && line.starts_with(v_prefix) {
+                vert_rec = parse_vert_line(comp.vertical, line)
+            }
+            if found_c.is_some() && vert_rec.is_some() {
+                break
+            }
+        }
+    }
+
+    let .Some(rec) = found_c else { return .None }
+    let wanted: Set<u32> = Set.new()
+    collect_id_set(rec.op_ids, mut wanted)
+    collect_id_set(rec.grid_ids, mut wanted)
+
+    let op_map: Map<u32, terrio_crs.datum.DatumOp> = Map.new()
+    if wanted.len() > 0 {
+        for line in text.lines() {
+            if line.len() < 3 || line.byte(0) != 'O' || line.byte(1) != '\t' {
+                continue
+            }
+            let tab2 = match try line.find_from("\t", 2) {
+                .Ok(pos) => pos
+                .Err(_) => continue
+            }
+            let kv: view str = line[2..tab2]
+            let .Some(id) = try_parse_u32(kv.to_owned()) else { continue }
+            if wanted.contains(id) {
+                if parse_op_line(line) is .Some(op) {
+                    op_map.insert(id, move op)
+                }
+            }
+        }
+    }
+
+    let ops: Vec<terrio_crs.datum.DatumOp> = []
+    for tok in rec.op_ids.split(",") {
+        let t = tok.trim()
+        if !t.is_empty() {
+            if try_parse_u32(t) is .Some(id) {
+                if op_map.get_view(id) is .Some(op) {
+                    ops.push(op.to_owned())
+                }
+            }
+        }
+    }
+    let grid_ops: Vec<terrio_crs.datum.DatumOp> = []
+    for tok in rec.grid_ids.split(",") {
+        let t = tok.trim()
+        if !t.is_empty() {
+            if try_parse_u32(t) is .Some(id) {
+                if op_map.get_view(id) is .Some(op) {
+                    grid_ops.push(op.to_owned())
+                }
+            }
+        }
+    }
+    .Some(SingleLookup { record: rec, ops, grid_ops, vertical: vert_rec })
+}

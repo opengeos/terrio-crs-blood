@@ -1,0 +1,11 @@
+terrio-crs-blood
+Copyright (c) 2026 Qiusheng Wu and contributors
+Licensed under the MIT License.
+
+This project is a minimal Blood port of terrio-crs (https://github.com/opengeos/terrio, MIT License),
+whose projection algorithms and geodetic conversions derive from PROJ (https://proj.org, MIT License)
+and whose embedded EPSG catalog derives from the EPSG Geodetic Parameter Dataset (https://epsg.org)
+as distributed via PROJ 9.9.1 and GDAL 3.13.3.
+
+EPSG Geodetic Parameter Dataset Terms of Use permit redistribution with attribution:
+https://epsg.org/terms-of-use.html

@@ -1,4 +1,5 @@
-// Geocentric conversions (Bowring inverse) and 3-/7-parameter Helmert datum transformations.
+// Geocentric conversions (Bowring inverse), 3-/7-/15-parameter Helmert datum transforms,
+// geographic/vertical offset steps, and PROJ multi-step datum pipelines.
 // Ported from terrio-crs (derived from PROJ, MIT license).
 
 namespace terrio_crs.datum
@@ -45,12 +46,58 @@ pub struct Mat3 {
     pub r22: f64
 }
 
+/// Time-dependent rates of change for a 15-parameter Helmert transformation (PROJ).
+pub struct HelmertRates {
+    pub t: Vec3
+    pub rot: Vec3
+    pub s: f64
+    pub dt: Vec3
+    pub drot: Vec3
+    pub ds: f64
+    pub epoch: f64
+    pub convention: RotationConvention
+    pub mode: RotationMode
+}
+
 /// 7-parameter Helmert transformation (with optional pivot for Molodensky-Badekas).
 pub struct Helmert {
     pub t: Vec3
     pub r: Mat3
     pub scale: f64
     pub pivot: Vec3
+}
+
+/// One step of a PROJ datum transformation pipeline.
+pub enum Step {
+    Cart { ell: terrio_crs.math.Ell, inv: bool }
+    Helmert { h: Helmert, inv: bool, rates: Option<HelmertRates> }
+    GeogOffset { dlon: f64, dlat: f64, dh: f64, inv: bool }
+    VertOffset {
+        lat0: f64
+        lon0: f64
+        dh: f64
+        slope_lat: f64
+        slope_lon: f64
+        rho0: f64
+        nu0: f64
+        inv: bool
+    }
+    ZFlip
+    GridPending { kind: str, grids: str, inv: bool }
+}
+
+/// A datum transformation to WGS 84 with area-of-use bounds and metadata.
+pub struct DatumOp {
+    pub name: str
+    /// West, south, east, north in degrees (`west > east` crosses the antimeridian).
+    pub bounds: [f64; 4]
+    /// Accuracy in metres (`< 0` if unknown).
+    pub accuracy: f64
+    pub offshore: bool
+    pub ballpark: bool
+    pub keeps_height: bool
+    pub has_grid: bool
+    pub steps: Vec<Step>
 }
 
 pub fn Mat3.identity() -> Mat3 {
@@ -221,4 +268,311 @@ pub fn geodetic_from_wgs84(dst_ell: terrio_crs.math.Ell, h: Helmert, lon: f64, l
     let xyz = to_cart(terrio_crs.math.Ell.wgs84(), lon, clamped, z)
     let dst_xyz = Helmert.apply(h, xyz, .Inverse)
     .Some(from_cart(dst_ell, dst_xyz))
+}
+
+/// Build a single `DatumOp` from a `+towgs84` Helmert shift.
+pub fn DatumOp.from_towgs84(src_ell: terrio_crs.math.Ell, h: Helmert) -> DatumOp {
+    let steps: Vec<Step> = []
+    steps.push(.Cart { ell: src_ell, inv: false })
+    steps.push(.Helmert { h: h.clone(), inv: false, rates: .None })
+    steps.push(.Cart { ell: terrio_crs.math.Ell.wgs84(), inv: true })
+    DatumOp {
+        name: "towgs84"
+        bounds: [-180.0, -90.0, 180.0, 90.0]
+        accuracy: -1.0
+        offshore: false
+        ballpark: false
+        keeps_height: false
+        has_grid: false
+        steps
+    }
+}
+
+/// Whether `(lon_deg, lat_deg)` lies inside this operation's area-of-use bounds.
+pub fn DatumOp.contains(op: DatumOp, lon_deg: f64, lat_deg: f64) -> bool {
+    let w = op.bounds[0]
+    let s = op.bounds[1]
+    let e = op.bounds[2]
+    let n = op.bounds[3]
+    if lat_deg < s - 1e-7 || lat_deg > n + 1e-7 {
+        return false
+    }
+    if w <= e {
+        lon_deg >= w - 1e-7 && lon_deg <= e + 1e-7
+    } else {
+        lon_deg >= w - 1e-7 || lon_deg <= e + 1e-7
+    }
+}
+
+priv fn step_apply(step: Step, v: Vec3, epoch: Option<f64>, reverse: bool) -> Option<Vec3> {
+    match step {
+        .Cart { ell, inv } => {
+            if inv != reverse {
+                .Some(from_cart(ell, v))
+            } else if std.f64.abs(v.y) > terrio_crs.math.HALF_PI + 1e-12 {
+                .None
+            } else {
+                let lat = std.f64.clamp(v.y, -terrio_crs.math.HALF_PI, terrio_crs.math.HALF_PI)
+                .Some(to_cart(ell, v.x, lat, v.z))
+            }
+        }
+        .Helmert { h, inv, rates } => {
+            let dir: Direction = if inv != reverse { .Inverse } else { .Forward }
+            if rates is .Some(q) && epoch is .Some(t_obs) && t_obs != q.epoch {
+                let dt = t_obs - q.epoch
+                let tt = Vec3 {
+                    x: q.t.x + q.dt.x * dt
+                    y: q.t.y + q.dt.y * dt
+                    z: q.t.z + q.dt.z * dt
+                }
+                let rot = Vec3 {
+                    x: q.rot.x + q.drot.x * dt
+                    y: q.rot.y + q.drot.y * dt
+                    z: q.rot.z + q.drot.z * dt
+                }
+                let h_t = Helmert.from_params(tt, rot, q.s + q.ds * dt, q.convention, q.mode, h.pivot)
+                .Some(Helmert.apply(h_t, v, dir))
+            } else {
+                .Some(Helmert.apply(h, v, dir))
+            }
+        }
+        .GeogOffset { dlon, dlat, dh, inv } => {
+            let sign = if inv != reverse { -1.0 } else { 1.0 }
+            .Some(Vec3 { x: v.x + sign * dlon, y: v.y + sign * dlat, z: v.z + sign * dh })
+        }
+        .VertOffset { lat0, lon0, dh, slope_lat, slope_lon, rho0, nu0, inv } => {
+            let sign = if inv != reverse { -1.0 } else { 1.0 }
+            let dphi = v.y - lat0
+            let dlam = terrio_crs.math.adjlon(v.x - lon0)
+            let offset = dh + slope_lat * rho0 * dphi + slope_lon * nu0 * dlam * std.f64.cos(v.y)
+            .Some(Vec3 { x: v.x, y: v.y, z: v.z + sign * offset })
+        }
+        .ZFlip => .Some(Vec3 { x: v.x, y: v.y, z: -v.z })
+        .GridPending { .. } => .None
+    }
+}
+
+/// Apply all steps of a `DatumOp` to geodetic `(lon_rad, lat_rad, h_m)` forward or in reverse.
+pub fn DatumOp.apply(op: DatumOp, pt: Vec3, epoch: Option<f64>, reverse: bool) -> Option<Vec3> {
+    let cur = pt
+    let keep_z = op.keeps_height
+    let saved_z = pt.z
+    let n = op.steps.len()
+    if reverse {
+        for step in 0u64..n {
+            let idx = n - 1 - step
+            let .Some(next) = step_apply(op.steps[idx], cur, epoch, true) else { return .None }
+            cur = next
+        }
+    } else {
+        for idx in 0u64..n {
+            let .Some(next) = step_apply(op.steps[idx], cur, epoch, false) else { return .None }
+            cur = next
+        }
+    }
+    if keep_z {
+        cur = Vec3 { x: cur.x, y: cur.y, z: saved_z }
+    }
+    .Some(cur)
+}
+
+// -----------------------------------------------------------------------------
+// Parser for `;`-separated step pipelines in `epsg.tsv`
+// -----------------------------------------------------------------------------
+
+priv fn step_kv_map(rest: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for raw in rest.split(" ") {
+        let tok = raw.trim()
+        if tok.is_empty() {
+            continue
+        }
+        let body = if tok.starts_with("+") {
+            let tail: view str = tok[1..]
+            tail.to_owned()
+        } else {
+            tok
+        }
+        match try body.find("=") {
+            .Ok(i) => {
+                let kv: view str = body[0..i]
+                let k = kv.to_owned()
+                let vv: view str = body[i + 1..]
+                let v = vv.to_owned()
+                m.insert(k, v)
+            }
+            .Err(_) => {
+                m.insert(body, "")
+            }
+        }
+    }
+    m
+}
+
+priv fn step_f64(m: Map<str, str>, key: str) -> Option<f64> {
+    if m.get_view(key) is .Some(v) {
+        (try std.num.parse_f64(v.to_owned())).ok()
+    } else {
+        .None
+    }
+}
+
+priv fn step_str(m: Map<str, str>, key: str) -> Option<str> {
+    if m.get_view(key) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+priv fn step_ellipsoid(m: Map<str, str>) -> Option<terrio_crs.math.Ell> {
+    if step_f64(m, "R") is .Some(r) {
+        return .Some(terrio_crs.math.Ell.sphere(r))
+    }
+    if step_f64(m, "a") is .Some(a) {
+        if step_f64(m, "rf") is .Some(rf) {
+            return .Some(terrio_crs.math.Ell.from_a_rf(a, rf))
+        }
+        if step_f64(m, "b") is .Some(b) {
+            return .Some(terrio_crs.math.Ell.from_a_b(a, b))
+        }
+        if step_f64(m, "f") is .Some(f) {
+            let rf = if f == 0.0 { 0.0 } else { 1.0 / f }
+            return .Some(terrio_crs.math.Ell.from_a_rf(a, rf))
+        }
+        if step_f64(m, "es") is .Some(es) {
+            return .Some(terrio_crs.math.Ell.from_a_es(a, es))
+        }
+        if step_f64(m, "e") is .Some(e) {
+            return .Some(terrio_crs.math.Ell.from_a_es(a, e * e))
+        }
+        if step_str(m, "ellps") is .Some(name) {
+            if terrio_crs.math.Ell.named(name) is .Some(ne) {
+                return .Some(terrio_crs.math.Ell.from_a_es(a, ne.es))
+            }
+        }
+        return .Some(terrio_crs.math.Ell.sphere(a))
+    }
+    if step_str(m, "ellps") is .Some(name) {
+        return terrio_crs.math.Ell.named(name)
+    }
+    .None
+}
+
+/// Parse a `;`-separated PROJ datum step pipeline from the EPSG catalog.
+pub fn parse_steps(spec: str) -> Option<Vec<Step>> {
+    let out: Vec<Step> = []
+    for raw_part in spec.split(";") {
+        let part = raw_part.trim()
+        if part.is_empty() {
+            continue
+        }
+        let inv = part.starts_with("inv ")
+        let body = if inv {
+            let tail: view str = part[4..]
+            tail.to_owned()
+        } else {
+            part
+        }
+        let name = body.clone()
+        let rest = ""
+        if (try body.find(" ")) is .Ok(sp) {
+            let nv: view str = body[0..sp]
+            name = nv.to_owned()
+            let rv: view str = body[sp + 1..]
+            rest = rv.to_owned()
+        }
+        let m = step_kv_map(rest)
+        match name {
+            "cart" => {
+                let .Some(ell) = step_ellipsoid(m) else { return .None }
+                out.push(.Cart { ell, inv })
+            }
+            "helmert" | "molobadekas" => {
+                if m.contains("theta") || m.contains("transpose") {
+                    return .None
+                }
+                let conv: RotationConvention = if step_str(m, "convention") is .Some("coordinate_frame") {
+                    .CoordinateFrame
+                } else {
+                    .PositionVector
+                }
+                let mode: RotationMode = if m.contains("exact") { .Exact } else { .Approximate }
+                let t = Vec3 {
+                    x: step_f64(m, "x") ?? 0.0
+                    y: step_f64(m, "y") ?? 0.0
+                    z: step_f64(m, "z") ?? 0.0
+                }
+                let rot = Vec3 {
+                    x: step_f64(m, "rx") ?? 0.0
+                    y: step_f64(m, "ry") ?? 0.0
+                    z: step_f64(m, "rz") ?? 0.0
+                }
+                let sc = step_f64(m, "s") ?? 0.0
+                let pivot = Vec3 {
+                    x: step_f64(m, "px") ?? 0.0
+                    y: step_f64(m, "py") ?? 0.0
+                    z: step_f64(m, "pz") ?? 0.0
+                }
+                let h = Helmert.from_params(t, rot, sc, conv, mode, pivot)
+                let dx = step_f64(m, "dx") ?? 0.0
+                let dy = step_f64(m, "dy") ?? 0.0
+                let dz = step_f64(m, "dz") ?? 0.0
+                let drx = step_f64(m, "drx") ?? 0.0
+                let dry = step_f64(m, "dry") ?? 0.0
+                let drz = step_f64(m, "drz") ?? 0.0
+                let ds = step_f64(m, "ds") ?? 0.0
+                let timed = dx != 0.0 || dy != 0.0 || dz != 0.0 || drx != 0.0 || dry != 0.0 || drz != 0.0 || ds != 0.0
+                let rates: Option<HelmertRates> = if timed {
+                    .Some(HelmertRates {
+                        t
+                        rot
+                        s: sc
+                        dt: Vec3 { x: dx, y: dy, z: dz }
+                        drot: Vec3 { x: drx, y: dry, z: drz }
+                        ds
+                        epoch: step_f64(m, "t_epoch") ?? 0.0
+                        convention: conv
+                        mode
+                    })
+                } else {
+                    .None
+                }
+                out.push(.Helmert { h, inv, rates })
+            }
+            "geogoffset" => {
+                let dlon = (step_f64(m, "dlon") ?? 0.0) * terrio_crs.math.SEC_TO_RAD
+                let dlat = (step_f64(m, "dlat") ?? 0.0) * terrio_crs.math.SEC_TO_RAD
+                let dh = step_f64(m, "dh") ?? 0.0
+                out.push(.GeogOffset { dlon, dlat, dh, inv })
+            }
+            "vertoffset" => {
+                let ell = step_ellipsoid(m) ?? terrio_crs.math.Ell.grs80()
+                let lat0 = terrio_crs.math.deg_to_rad(step_f64(m, "lat_0") ?? 0.0)
+                let lon0 = terrio_crs.math.deg_to_rad(step_f64(m, "lon_0") ?? 0.0)
+                let s = std.f64.sin(lat0)
+                let w = 1.0 - ell.es * s * s
+                let sw = std.f64.sqrt(w)
+                out.push(.VertOffset {
+                    lat0
+                    lon0
+                    dh: step_f64(m, "dh") ?? 0.0
+                    slope_lat: (step_f64(m, "slope_lat") ?? 0.0) * terrio_crs.math.SEC_TO_RAD
+                    slope_lon: (step_f64(m, "slope_lon") ?? 0.0) * terrio_crs.math.SEC_TO_RAD
+                    rho0: ell.a * (1.0 - ell.es) / (w * sw)
+                    nu0: ell.a / sw
+                    inv
+                })
+            }
+            "axisswap" => {
+                if step_str(m, "order") is .Some("1,2,-3") {
+                    out.push(.ZFlip)
+                } else {
+                    return .None
+                }
+            }
+            "hgridshift" | "vgridshift" | "gridshift" | "xyzgridshift" | "deformation" => {
+                let grids = step_str(m, "grids") ?? ""
+                out.push(.GridPending { kind: name, grids, inv })
+            }
+            _ => return .None
+        }
+    }
+    .Some(out)
 }

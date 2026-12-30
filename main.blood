@@ -8,52 +8,33 @@ priv fn usage_text() -> str {
     terrio-crs-blood (minimal Blood port of terrio-crs)
 
     Usage:
-      terrio-crs <SRC> --to <DST> <X> <Y> [Z]
+      terrio-crs <SRC> --to <DST> [--epoch <YEAR>] [--authority-order] <X> <Y> [Z]
       terrio-crs <SRC> --to <DST> --bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>
       terrio-crs <SRC> --to <DST>              (reads `x y [z]` lines from stdin)
       terrio-crs --info <CRS>                  (inspect a CRS definition)
-      terrio-crs --list                        (list built-in EPSG codes & projections)
+      terrio-crs --catalog-stats               (show embedded EPSG catalog size)
+      terrio-crs --list                        (list supported +proj= methods)
       terrio-crs --help
 
     Examples:
       terrio-crs EPSG:4326 --to EPSG:3857 -122.4194 37.7749
       terrio-crs EPSG:32610 --to EPSG:4326 699960 3900000
-      terrio-crs EPSG:4326 --to EPSG:5070 -96.0 39.0
-      terrio-crs EPSG:27700 --to EPSG:4326 530000 180000
+      terrio-crs EPSG:7415 --to EPSG:4326 122096.81 486744.86 12.5
       terrio-crs EPSG:3031 --to EPSG:4326 --bounds -1000000 -1000000 1000000 1000000
     """
 }
 
 priv fn list_text() -> str {
     """
-    Built-in EPSG codes:
-      EPSG:4326           WGS 84 (geographic)
-      EPSG:4269           NAD83 (geographic)
-      EPSG:4258           ETRS89 (geographic)
-      EPSG:4267           NAD27 (geographic, 3-param Helmert)
-      EPSG:4230           ED50 (geographic, 3-param Helmert)
-      EPSG:4314           DHDN / Potsdam (geographic, 7-param Helmert)
-      EPSG:3857           WGS 84 / Pseudo-Mercator
-      EPSG:32601..32660   WGS 84 / UTM zone 1N..60N
-      EPSG:32701..32760   WGS 84 / UTM zone 1S..60S
-      EPSG:26901..26923   NAD83 / UTM zone 1N..23N
-      EPSG:5070           NAD83 / Conus Albers
-      EPSG:2154           RGF93 v1 / Lambert-93
-      EPSG:3031           WGS 84 / Antarctic Polar Stereographic
-      EPSG:3413           WGS 84 / NSIDC Sea Ice Polar Stereographic North
-      EPSG:3995           WGS 84 / Arctic Polar Stereographic
-      EPSG:3035           ETRS89-extended / LAEA Europe
-      EPSG:28992          Amersfoort / RD New (Double Stereographic)
-      EPSG:2056           CH1903+ / LV95 (Swiss Oblique Mercator)
-      EPSG:5514           S-JTSK / Krovak East North
-      EPSG:6933           WGS 84 / NSIDC EASE-Grid 2.0 Global (CEA)
-      EPSG:8857           WGS 84 / Equal Earth Greenwich
-      EPSG:26931          NAD83 / Alaska zone 1 (Hotine Oblique Mercator)
-      EPSG:27700          OSGB36 / British National Grid (7-param Helmert)
+    Embedded EPSG catalog:
+      8,545 EPSG CRSs (geographic, projected, geocentric)
+      5,518 datum transformations (Helmert, time-dependent 15-param, Molodensky-Badekas, GeogOffset, VertOffset)
+        585 compound CRSs (horizontal + vertical)
+        309 vertical CRSs
 
-    Supported +proj= methods (27):
-      longlat, merc, tmerc, utm, lcc, aea, stere, eqdc, laea, sterea, somerc,
-      cass, poly, eqc, sinu, bonne, mill, cea, eqearth, omerc, krovak,
+    Supported +proj= methods (28):
+      longlat, geocent, merc, tmerc, utm, lcc, aea, stere, eqdc, laea, sterea,
+      somerc, cass, poly, eqc, sinu, bonne, mill, cea, eqearth, omerc, krovak,
       mod_krovak, aeqd, ortho, geos, robin, eck4, natearth, moll, wag4, wag5
     """
 }
@@ -67,7 +48,13 @@ priv fn fmt_coord(v: f64, is_geo: bool) -> str {
 
 /// Format a CRS summary string.
 pub fn format_crs_info(c: Crs) -> str {
-    let kind = if c.is_geographic { "geographic (degrees)" } else { "projected" }
+    let kind = if c.is_geocentric {
+        "geocentric (XYZ)"
+    } else if c.is_geographic {
+        if c.is_three_d { "geographic 3D (degrees)" } else { "geographic (degrees)" }
+    } else {
+        "projected"
+    }
     let epsg_line = if c.epsg is .Some(code) { "EPSG:$code" } else { "(custom PROJ)" }
     let axes_line = if Crs.has_north_east_axis_order(c) { "North/East (authority)" } else { "East/North (XY)" }
     let a_str = ""
@@ -80,17 +67,45 @@ pub fn format_crs_info(c: Crs) -> str {
         std.text.push_f64_trimmed(mut s, 1.0 / f, 9)
         s
     }
-    let datum_line = if c.towgs84 is .Some(_) { "Helmert 7-parameter to WGS 84" } else { "none / WGS 84 equivalent" }
-    "Name:      ${c.name}\nCode:      $epsg_line\nKind:      $kind\nAxes:      $axes_line\nEllipsoid: a=$a_str m, 1/f=$rf_str\nDatum:     $datum_line\n"
+    let op_count = c.ops.len()
+    let datum_line = if c.datum_code != 0 {
+        "EPSG:${c.datum_code} ($op_count ops)"
+    } else if op_count > 0 {
+        "custom ($op_count ops)"
+    } else {
+        "none / WGS 84 equivalent"
+    }
+    let out = "Name:      ${c.name}\nCode:      $epsg_line\nKind:      $kind\nAxes:      $axes_line\nEllipsoid: a=$a_str m, 1/f=$rf_str\nDatum:     $datum_line\n"
+    if c.area is .Some(area) {
+        let w = fmt_coord(area[0], true)
+        let s = fmt_coord(area[1], true)
+        let e = fmt_coord(area[2], true)
+        let n = fmt_coord(area[3], true)
+        out.push("Area:      [$w, $s, $e, $n]\n")
+    }
+    if c.vertical is .Some(v) {
+        let dir = if v.down { "down" } else { "up" }
+        out.push("Vertical:  ${v.name} (EPSG:${v.code}, $dir)\n")
+    }
+    out
 }
 
-priv fn format_point_line(tf: Transform, x: f64, y: f64, z_opt: Option<f64>) -> str fails { terrio_crs.proj.CrsError } {
+priv fn format_point_line(tf: Transform, x: f64, y: f64, z_opt: Option<f64>, epoch_opt: Option<f64>) -> str fails { terrio_crs.proj.CrsError } {
     if z_opt is .Some(z) {
-        let p = Transform.transform_3d(tf, x, y, z)?
+        let p = if epoch_opt is .Some(ep) {
+            Transform.transform_4d(tf, x, y, z, ep)?
+        } else {
+            Transform.transform_3d(tf, x, y, z)?
+        }
         let sx = fmt_coord(p.x, tf.dst.is_geographic)
         let sy = fmt_coord(p.y, tf.dst.is_geographic)
         let sz = fmt_coord(p.z, false)
         "$sx $sy $sz\n"
+    } else if epoch_opt is .Some(ep) {
+        let p = Transform.transform_4d(tf, x, y, 0.0, ep)?
+        let sx = fmt_coord(p.x, tf.dst.is_geographic)
+        let sy = fmt_coord(p.y, tf.dst.is_geographic)
+        "$sx $sy\n"
     } else {
         let p = Transform.transform_2d(tf, x, y)?
         let sx = fmt_coord(p.x, tf.dst.is_geographic)
@@ -131,7 +146,7 @@ pub fn transform_lines(tf: Transform, input: str) -> str fails { terrio_crs.proj
         } else {
             .None
         }
-        out.push(format_point_line(tf, x, y, z_opt)?)
+        out.push(format_point_line(tf, x, y, z_opt, .None)?)
     }
     out
 }
@@ -160,6 +175,21 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     if first == "--list" {
         return write_stdout(list_text())
     }
+    if first == "--catalog-stats" {
+        let stats = try {
+            let cat = terrio_crs.epsg.EpsgCatalog.load()?
+            let nc = terrio_crs.epsg.EpsgCatalog.crs_count(cat)
+            let no = terrio_crs.epsg.EpsgCatalog.op_count(cat)
+            let nk = terrio_crs.epsg.EpsgCatalog.compound_count(cat)
+            "EPSG CRSs: $nc\nDatum ops: $no\nCompounds: $nk\n"
+        } catch {
+            terrio_crs.proj.CrsError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                return 1
+            }
+        }
+        return write_stdout(stats)
+    }
     if first == "--info" {
         if args.len() != 2 {
             std.sys.Stdio.eprintln("error: --info requires a CRS specification")
@@ -177,12 +207,26 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
         return write_stdout(info)
     }
     let always_xy = true
+    let epoch_opt: Option<f64> = .None
     let clean_args: Vec<str> = []
-    for a in args {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
         if a == "--authority-order" {
             always_xy = false
+            i += 1
+        } else if a == "--epoch" && i + 1 < args.len() {
+            let ep = parse_coord_arg(args[i + 1], "epoch") catch {
+                terrio_crs.proj.CrsError { message } => {
+                    std.sys.Stdio.eprintln("error: $message")
+                    return 2
+                }
+            }
+            epoch_opt = .Some(ep)
+            i += 2
         } else {
             clean_args.push(a.clone())
+            i += 1
         }
     }
     if clean_args.len() < 3 || clean_args[1] != "--to" {
@@ -192,9 +236,17 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     let src_spec = clean_args[0]
     let dst_spec = clean_args[2]
     let tf = try {
-        let sc = Crs.parse(src_spec)?
-        let dc = Crs.parse(dst_spec)?
-        Transform.with_options(sc, dc, TransformOptions { always_xy })
+        let needs_cat = !src_spec.trim().starts_with("+") && !dst_spec.trim().starts_with("+")
+        if needs_cat {
+            let cat = terrio_crs.epsg.EpsgCatalog.load()?
+            let sc = Crs.parse_with_catalog(cat, src_spec)?
+            let dc = Crs.parse_with_catalog(cat, dst_spec)?
+            Transform.with_options(sc, dc, TransformOptions { always_xy })
+        } else {
+            let sc = Crs.parse(src_spec)?
+            let dc = Crs.parse(dst_spec)?
+            Transform.with_options(sc, dc, TransformOptions { always_xy })
+        }
     } catch {
         terrio_crs.proj.CrsError { message } => {
             std.sys.Stdio.eprintln("error: $message")
@@ -255,7 +307,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
         } else {
             .None
         }
-        format_point_line(tf, x, y, z_opt)?
+        format_point_line(tf, x, y, z_opt, epoch_opt)?
     } catch {
         terrio_crs.proj.CrsError { message } => {
             std.sys.Stdio.eprintln("error: $message")

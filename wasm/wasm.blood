@@ -95,3 +95,32 @@ pub fn transform_bounds(
     out[3] = res.max_y
     0
 }
+
+/// Transform a 4D coordinate `(x, y, z, epoch)` between two EPSG codes (time-dependent Helmert).
+/// Writes `[x, y, z]` into `out` (requires `out.len() >= 3`).
+@export("terrio_crs_transform_4d")
+pub fn transform_4d(
+    src_epsg: u32,
+    dst_epsg: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    epoch: f64,
+    mut out: [f64],
+) -> i32 {
+    if out.len() < 3 {
+        return -1
+    }
+    let pt = try {
+        let src = terrio_crs.Crs.from_epsg(src_epsg)?
+        let dst = terrio_crs.Crs.from_epsg(dst_epsg)?
+        let tf = terrio_crs.Transform.new(src, dst)
+        terrio_crs.Transform.transform_4d(tf, x, y, z, epoch)?
+    } catch {
+        terrio_crs.proj.CrsError { .. } => return -2
+    }
+    out[0] = pt.x
+    out[1] = pt.y
+    out[2] = pt.z
+    0
+}

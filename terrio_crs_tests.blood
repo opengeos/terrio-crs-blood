@@ -371,3 +371,75 @@ test "Crs.equivalent and authority axis order options" {
     assert_near(p.x, -13627665.271218073, 1e-6)
     assert_near(p.y, 4547675.354340558, 1e-6)
 }
+
+test "embedded EPSG catalog loads 8545 CRSs, 5518 ops, and 585 compounds" {
+    let cat = terrio_crs.epsg.EpsgCatalog.load()?
+    assert terrio_crs.epsg.EpsgCatalog.crs_count(cat) == 8545
+    assert terrio_crs.epsg.EpsgCatalog.op_count(cat) == 5518
+    assert terrio_crs.epsg.EpsgCatalog.compound_count(cat) == 585
+
+    // Verify batch lookup via preloaded catalog across global EPSG codes
+    let wgs = Crs.from_epsg_with_catalog(cat, 4326)?
+    let ca = Crs.from_epsg_with_catalog(cat, 2227)?
+    let jp = Crs.from_epsg_with_catalog(cat, 6677)?
+    let au = Crs.from_epsg_with_catalog(cat, 7855)?
+    let ai = Crs.from_epsg_with_catalog(cat, 2000)?
+
+    let p_ca = Transform.transform_2d(Transform.new(wgs, ca), -122.4194, 37.7749)?
+    assert_near(p_ca.x, 6006957.098431595, 1e-3)
+    assert_near(p_ca.y, 2110309.1814640393, 1e-3)
+
+    let p_jp = Transform.transform_2d(Transform.new(wgs, jp), 139.6917, 35.6895)?
+    assert_near(p_jp.x, -12818.777026406508, 1e-3)
+    assert_near(p_jp.y, -34439.1888322786, 1e-3)
+
+    let p_au = Transform.transform_2d(Transform.new(wgs, au), 149.1300, -35.2809)?
+    assert_near(p_au.x, 693714.4344860273, 1e-3)
+    assert_near(p_au.y, 6093725.1846539695, 1e-3)
+
+    let p_ai = Transform.transform_2d(Transform.new(wgs, ai), -63.05, 18.22)?
+    assert_near(p_ai.x, 288860.37025680696, 1e-3)
+    assert_near(p_ai.y, 2015021.2225196701, 1e-3)
+}
+
+test "compound CRS (EPSG:7415) and geocentric XYZ (EPSG:4978) round-trip" {
+    let tf_comp = Transform.from_specs("EPSG:7415", "EPSG:4326")?
+    let p = Transform.transform_3d(tf_comp, 122096.81, 486744.86, 12.5)?
+    assert_near(p.x, 4.9041, 1e-4)
+    assert_near(p.y, 52.3676, 1e-4)
+    assert_near(p.z, 12.5, 1e-6)
+
+    let tf_xyz = Transform.from_specs("EPSG:4326", "EPSG:4978")?
+    let xyz = Transform.transform_3d(tf_xyz, -122.4194, 37.7749, 100.0)?
+    let tf_back = Transform.from_specs("EPSG:4978", "EPSG:4326")?
+    let back = Transform.transform_3d(tf_back, xyz.x, xyz.y, xyz.z)?
+    assert_near(back.x, -122.4194, 1e-11)
+    assert_near(back.y, 37.7749, 1e-11)
+    assert_near(back.z, 100.0, 1e-6)
+}
+
+test "15-parameter time-dependent Helmert pipeline varies with epoch" {
+    let .Some(steps) = terrio_crs.datum.parse_steps(
+        "cart ellps=GRS80;helmert x=0 y=0 z=0 dx=0.05 dy=0 dz=0 t_epoch=2000;inv cart ellps=WGS84",
+    ) else {
+        assert false
+        return
+    }
+    let op = terrio_crs.datum.DatumOp {
+        name: "timed-test"
+        bounds: [-180.0, -90.0, 180.0, 90.0]
+        accuracy: 0.01
+        offshore: false
+        ballpark: false
+        keeps_height: false
+        has_grid: false
+        steps
+    }
+    let pt = terrio_crs.datum.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let .Some(p2000) = terrio_crs.datum.DatumOp.apply(op, pt, .Some(2000.0), false) else { assert false; return }
+    let .Some(p2020) = terrio_crs.datum.DatumOp.apply(op, pt, .Some(2020.0), false) else { assert false; return }
+    // At (lon=0, lat=0), +dx of 0.05 m/yr * 20 yr = +1.0 m radial height shift
+    assert_near(p2020.z - p2000.z, 1.0, 1e-6)
+    let .Some(back) = terrio_crs.datum.DatumOp.apply(op, p2020, .Some(2020.0), true) else { assert false; return }
+    assert_near(back.z, 0.0, 1e-6)
+}
