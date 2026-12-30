@@ -1303,6 +1303,8 @@ pub struct KrovakConfig {
 
 pub fn Krovak.new(cfg: KrovakConfig) -> Krovak fails { CrsError } {
     let czech = if cfg.czech { 1.0 } else { -1.0 }
+    // Match PROJ krovak.cpp: projection math always uses Bessel 1841 parameters
+    // regardless of the CRS ellipsoid (which is used only for datum shifts).
     let e = std.f64.sqrt(KROVAK_ES)
     let es = KROVAK_ES
     let (sp0, cp0) = std.f64.sin_cos(cfg.phi0)
@@ -1345,6 +1347,9 @@ pub fn Krovak.fwd(kr: Krovak, lam: f64, phi: f64) -> Option<Point2> {
     let s = std.f64.asin(cad * su + sad * cu * cdv)
     let cos_s = std.f64.cos(s)
     if cos_s < 1e-12 {
+        if s < 0.0 {
+            return .None
+        }
         return .Some(Point2 { x: 0.0, y: 0.0 })
     }
     let d = std.f64.asin(cu * sdv / cos_s)
@@ -1390,15 +1395,15 @@ pub fn Krovak.inv(kr: Krovak, x: f64, y: f64) -> Option<Point2> {
     let phi = u
     let k_inv = std.f64.pow(kr.k, -1.0 / kr.alpha)
     let tan_u = std.f64.pow(std.f64.tan(u / 2.0 + terrio_crs.math.FORT_PI), 1.0 / kr.alpha)
-    for _ in 0..15 {
+    for _ in 0..25 {
         let sp = std.f64.sin(phi)
         let fi1 = 2.0 * (std.f64.atan(k_inv * tan_u * std.f64.pow((1.0 + kr.e * sp) / (1.0 - kr.e * sp), kr.e / 2.0)) - terrio_crs.math.FORT_PI)
-        if std.f64.abs(fi1 - phi) < 1e-15 {
+        if std.f64.abs(fi1 - phi) < 1e-14 {
             return .Some(Point2 { x: lam, y: fi1 })
         }
         phi = fi1
     }
-    .Some(Point2 { x: lam, y: phi })
+    .None
 }
 
 // -----------------------------------------------------------------------------
@@ -1866,10 +1871,13 @@ priv fn robin_dv(tbl: [f64; 76], band: u64, z: f64) -> f64 {
 }
 
 pub fn robin_fwd(lam: f64, phi: f64) -> Option<Point2> {
-    if std.f64.is_nan(phi) {
+    if !std.f64.is_finite(phi) || !std.f64.is_finite(lam) {
         return .None
     }
     let dphi = std.f64.abs(phi)
+    if dphi > terrio_crs.math.HALF_PI + 1e-12 {
+        return .None
+    }
     let raw_i = std.f64.floor(dphi * ROBIN_C1 + 1e-15).to_u64()
     let i = if raw_i > 18 { 18 } else { raw_i }
     let z = terrio_crs.math.rad_to_deg(dphi - ROBIN_RC1 * i.to_f64())
@@ -1879,11 +1887,11 @@ pub fn robin_fwd(lam: f64, phi: f64) -> Option<Point2> {
 }
 
 pub fn robin_inv(x: f64, y: f64) -> Option<Point2> {
-    let lam = x / ROBIN_FXC
-    let phi = std.f64.abs(y / ROBIN_FYC)
-    if std.f64.is_nan(phi) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
         return .None
     }
+    let lam = x / ROBIN_FXC
+    let phi = std.f64.abs(y / ROBIN_FYC)
     if phi >= 1.0 {
         if phi > 1.000001 {
             return .None
@@ -1939,21 +1947,28 @@ pub fn Eck4.fwd(e: Eck4, lam: f64, phi: f64) -> Option<Point2> {
     if !std.f64.is_finite(lam) || !std.f64.is_finite(phi) {
         return .None
     }
+    if std.f64.abs(phi) >= terrio_crs.math.HALF_PI - 1e-12 {
+        return .Some(Point2 { x: ECK4_CX * lam, y: if phi < 0.0 { -ECK4_CY } else { ECK4_CY } })
+    }
     let p = ECK4_CP * std.f64.sin(phi)
     let v = phi * phi
     let theta = phi * (0.895168 + v * (0.0218849 + v * 0.00826809))
-    let converged = for _ in 0..6 {
+    let converged = for _ in 0..25 {
         let (s, c) = std.f64.sin_cos(theta)
-        let step = (theta + s * (c + 2.0) - p) / (1.0 + c * (c + 2.0) - s * s)
+        let denom = 1.0 + c * (c + 2.0) - s * s
+        if std.f64.abs(denom) < 1e-15 {
+            return .None
+        }
+        let step = (theta + s * (c + 2.0) - p) / denom
         theta -= step
-        if std.f64.abs(step) < 1e-7 {
+        if std.f64.abs(step) < 1e-10 {
             break true
         }
     } else {
         false
     }
-    if !converged {
-        return .Some(Point2 { x: ECK4_CX * lam, y: if theta < 0.0 { -ECK4_CY } else { ECK4_CY } })
+    if !converged || !std.f64.is_finite(theta) {
+        return .None
     }
     let (st, ct) = std.f64.sin_cos(theta)
     .Some(Point2 { x: ECK4_CX * lam * (1.0 + ct), y: ECK4_CY * st })
@@ -2064,17 +2079,27 @@ pub fn Moll.fwd(m: Moll, lam: f64, phi: f64) -> Option<Point2> {
         return .None
     }
     let k = m.cp * std.f64.sin(phi)
+    if std.f64.abs(std.f64.abs(k) - terrio_crs.math.PI) < 1e-12 {
+        return .Some(Point2 { x: 0.0, y: if k < 0.0 { -m.cy } else { m.cy } })
+    }
     let theta = phi
     let converged = for _ in 0..30 {
-        let step = (theta + std.f64.sin(theta) - k) / (1.0 + std.f64.cos(theta))
+        let denom = 1.0 + std.f64.cos(theta)
+        if std.f64.abs(denom) < 1e-15 {
+            return .None
+        }
+        let step = (theta + std.f64.sin(theta) - k) / denom
         theta -= step
-        if std.f64.abs(step) < 1e-7 {
+        if std.f64.abs(step) < 1e-10 {
             break true
         }
     } else {
         false
     }
-    let half_t = if converged { theta * 0.5 } else { std.f64.copysign(terrio_crs.math.HALF_PI, theta) }
+    if !converged || !std.f64.is_finite(theta) {
+        return .None
+    }
+    let half_t = theta * 0.5
     let (st, ct) = std.f64.sin_cos(half_t)
     .Some(Point2 { x: m.cx * lam * ct, y: m.cy * st })
 }

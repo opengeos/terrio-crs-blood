@@ -553,6 +553,30 @@ test "projection edge cases: eqc/cea poles, high-flattening cea poles, laea disc
     let p_cz = Transform.transform_2d(tf_cz_f, 14.4378, 50.0755)?
     assert_near(p_cz.x, 742907.1890214921, 1e-3)
     assert_near(p_cz.y, 1046567.9139431092, 1e-3)
+
+    // Robinson rejects non-finite and out-of-range latitudes without trapping.
+    let tf_rob = Transform.from_specs("EPSG:4326", "+proj=robin +lon_0=0 +datum=WGS84")?
+    let rob_inf = try Transform.transform_2d(tf_rob, 0.0, std.f64.INFINITY)
+    assert rob_inf.is_err()
+    let rob_huge = try Transform.transform_2d(tf_rob, 0.0, 1e308)
+    assert rob_huge.is_err()
+
+    // Eck4 and Moll handle exact poles and near-pole latitudes accurately.
+    let tf_eck4_f = Transform.from_specs("EPSG:4326", "+proj=eck4 +lon_0=0 +datum=WGS84")?
+    let tf_eck4_i = Transform.from_specs("+proj=eck4 +lon_0=0 +datum=WGS84", "EPSG:4326")?
+    let pe_pole = Transform.transform_2d(tf_eck4_f, 30.0, 90.0)?
+    let be_pole = Transform.transform_2d(tf_eck4_i, pe_pole.x, pe_pole.y)?
+    assert_near(be_pole.x, 30.0, 1e-8)
+    assert_near(be_pole.y, 90.0, 1e-8)
+    let pe_near = Transform.transform_2d(tf_eck4_f, 30.0, 89.9999)?
+    let be_near = Transform.transform_2d(tf_eck4_i, pe_near.x, pe_near.y)?
+    assert_near(be_near.x, 30.0, 1e-5)
+    assert_near(be_near.y, 89.9999, 1e-5)
+
+    let tf_moll_f = Transform.from_specs("EPSG:4326", "+proj=moll +lon_0=0 +datum=WGS84")?
+    let pm_pole = Transform.transform_2d(tf_moll_f, 30.0, 90.0)?
+    assert_near(pm_pole.x, 0.0, 1e-6)
+    assert pm_pole.y > 9_000_000.0
 }
 
 test "inverse round-trips for additional Tier 1 projections" {
