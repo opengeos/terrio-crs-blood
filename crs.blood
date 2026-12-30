@@ -32,6 +32,8 @@ pub struct Crs {
     pub y0: f64
     /// Linear unit size in metres (`1.0` for metres, `0.3048` for ft, etc.).
     pub to_meter: f64
+    /// Angular unit size in degrees (`1.0` for degrees, `0.9` for grads via `+to_deg=`).
+    pub to_deg: f64
     /// Prime meridian offset east of Greenwich in radians.
     pub pm_rad: f64
     /// Datum transformations to WGS 84 without grids (in priority order).
@@ -59,7 +61,7 @@ pub struct Crs {
     pub axis_neg_y: bool
 }
 
-/// Options controlling coordinate transformation axis handling.
+/// Options controlling coordinate transformation axis handling and ballpark datum fallback.
 @derive(Copy)
 pub struct TransformOptions {
     /// When `true` (default), use GIS `(x/lon, y/lat)` order regardless of EPSG authority geographic axis order.
@@ -67,10 +69,13 @@ pub struct TransformOptions {
     /// Note: explicit PROJ `+axis=` projected orientations (such as `+axis=wsu` for `EPSG:2054`) are always applied,
     /// matching PROJ and `terrio` v0.16.1.
     pub always_xy: bool
+    /// When `true` (default, matching PROJ/`terrio` `ALLOW_BALLPARK=YES`), allow ballpark datum fallback
+    /// operations when no accurate non-grid operation is available. Set `false` to fail with `CrsError`.
+    pub allow_ballpark: bool
 }
 
 pub fn TransformOptions.default() -> TransformOptions {
-    TransformOptions { always_xy: true }
+    TransformOptions { always_xy: true, allow_ballpark: true }
 }
 
 /// Reusable coordinate transformation between a source CRS and a destination CRS.
@@ -78,6 +83,7 @@ pub struct Transform {
     pub src: Crs
     pub dst: Crs
     pub always_xy: bool
+    pub allow_ballpark: bool
 }
 
 priv fn utm_lam0(zone: u32) -> f64 {
@@ -327,6 +333,7 @@ priv fn mk_projected(
         x0
         y0
         to_meter
+        to_deg: 1.0
         pm_rad
         ops
         grid_ops: []
@@ -370,6 +377,14 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
     } else {
         1.0
     }
+    let to_deg = if param_f64(params, "to_deg")? is .Some(td) {
+        if td <= 0.0 || !std.f64.is_finite(td) {
+            fail terrio_crs.proj.CrsError { message: "+to_deg must be finite and positive" }
+        }
+        td
+    } else {
+        1.0
+    }
     let pm_rad = if param_str(params, "pm") is .Some(pm) {
         if terrio_crs.math.prime_meridian(pm) is .Some(deg) {
             terrio_crs.math.deg_to_rad(deg)
@@ -393,6 +408,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
             x0: 0.0
             y0: 0.0
             to_meter: 1.0
+            to_deg
             pm_rad
             ops
             grid_ops: []
@@ -418,6 +434,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
             x0: 0.0
             y0: 0.0
             to_meter
+            to_deg: 1.0
             pm_rad
             ops
             grid_ops: []
@@ -704,8 +721,24 @@ priv fn from_epsg_fast(code: u32) -> Option<Crs> fails { terrio_crs.proj.CrsErro
             })
         }
         27700 => {
-            let c = Crs.from_proj("+proj=tmerc +lat_0=49 +lon_0=-2 +k=0.9996012717 +x_0=400000 +y_0=-100000 +datum=OSGB36 +units=m")?
-            .Some(Crs { name: "OSGB36 / British National Grid", epsg: .Some(27700), datum_code: 6277, geog_code: 4277, ..c })
+            let c = Crs.from_proj("+proj=tmerc +lat_0=49 +lon_0=-2 +k=0.9996012717 +x_0=400000 +y_0=-100000 +ellps=airy +units=m")?
+            let h = terrio_crs.datum.Helmert.from_towgs84(446.448, -125.157, 542.06, 0.15, 0.247, 0.842, -20.489)
+            let base_op = terrio_crs.datum.DatumOp.from_towgs84(c.ell, h)
+            let osgb_op = terrio_crs.datum.DatumOp {
+                name: "OSGB36 to WGS 84 (6)"
+                bounds: [-8.82, 49.79, 1.92, 60.94]
+                accuracy: 2.0
+                keeps_height: true
+                ..base_op
+            }
+            .Some(Crs {
+                name: "OSGB36 / British National Grid"
+                epsg: .Some(27700)
+                datum_code: 6277
+                geog_code: 4277
+                ops: [osgb_op]
+                ..c
+            })
         }
         _ => .None
     }
@@ -812,8 +845,12 @@ priv fn approx(a: f64, b: f64, tol: f64) -> bool {
     std.f64.abs(a - b) <= tol
 }
 
-priv fn apply_single_op(op: terrio_crs.datum.DatumOp, probe: terrio_crs.datum.Vec3) -> Option<terrio_crs.datum.Vec3> {
-    terrio_crs.datum.DatumOp.apply(op, probe, .None, false)
+priv fn apply_single_op(
+    op: terrio_crs.datum.DatumOp,
+    probe: terrio_crs.datum.Vec3,
+    epoch: Option<f64>,
+) -> Option<terrio_crs.datum.Vec3> {
+    terrio_crs.datum.DatumOp.apply(op, probe, epoch, false)
 }
 
 priv fn vec3_eq(va: terrio_crs.datum.Vec3, vb: terrio_crs.datum.Vec3) -> bool {
@@ -821,19 +858,26 @@ priv fn vec3_eq(va: terrio_crs.datum.Vec3, vb: terrio_crs.datum.Vec3) -> bool {
 }
 
 priv fn op_pair_eq(oa: terrio_crs.datum.DatumOp, ob: terrio_crs.datum.DatumOp) -> bool {
+    if oa.keeps_height != ob.keeps_height {
+        return false
+    }
     let probes: [terrio_crs.datum.Vec3; 2] = [
         terrio_crs.datum.Vec3 { x: 0.1, y: 0.7, z: 0.0 },
         terrio_crs.datum.Vec3 { x: -0.4, y: -0.5, z: 100.0 },
     ]
-    for i in 0u64..2 {
-        let probe = probes[i]
-        match (apply_single_op(oa, probe), apply_single_op(ob, probe)) {
-            (.Some(va), .Some(vb)) => {
-                if !vec3_eq(va, vb) {
-                    return false
+    let epochs: [Option<f64>; 3] = [.None, .Some(2000.0), .Some(2025.0)]
+    for e_idx in 0u64..3 {
+        let ep = epochs[e_idx]
+        for i in 0u64..2 {
+            let probe = probes[i]
+            match (apply_single_op(oa, probe, ep), apply_single_op(ob, probe, ep)) {
+                (.Some(va), .Some(vb)) => {
+                    if !vec3_eq(va, vb) {
+                        return false
+                    }
                 }
+                _ => return false
             }
-            _ => return false
         }
     }
     true
@@ -869,7 +913,11 @@ priv fn ops_equivalent(a: Crs, b: Crs) -> bool {
     for i in 0u64..a.ops.len() {
         let oa = a.ops[i]
         let ob = b.ops[i]
-        if oa.offshore != ob.offshore || oa.ballpark != ob.ballpark || oa.has_grid != ob.has_grid {
+        if oa.offshore != ob.offshore
+            || oa.ballpark != ob.ballpark
+            || oa.has_grid != ob.has_grid
+            || !approx(op_score(oa), op_score(ob), 1e-6)
+        {
             return false
         }
         for k in 0u64..4 {
@@ -901,7 +949,10 @@ pub fn Crs.equivalent(a: Crs, b: Crs) -> bool {
     if !terrio_crs.math.Ell.eq_approx(a.ell, b.ell) {
         return false
     }
-    if !approx(a.pm_rad, b.pm_rad, 1e-11) {
+    if !approx(a.pm_rad, b.pm_rad, 1e-11)
+        || !approx(a.to_meter, b.to_meter, 1e-12)
+        || !approx(a.to_deg, b.to_deg, 1e-12)
+    {
         return false
     }
     if !ops_equivalent(a, b) {
@@ -922,21 +973,27 @@ pub fn Crs.equivalent(a: Crs, b: Crs) -> bool {
     if !approx(a.lam0, b.lam0, 1e-11)
         || !approx(a.x0, b.x0, 1e-6)
         || !approx(a.y0, b.y0, 1e-6)
-        || !approx(a.to_meter, b.to_meter, 1e-12)
     {
         return false
     }
     terrio_crs.proj.Projection.eq_approx(a.proj, b.proj)
 }
 
-/// Create a coordinate transformation from `src` to `dst` (GIS `(x/lon, y/lat)` order).
+/// Create a coordinate transformation from `src` to `dst` with default options
+/// (`always_xy: true` for EPSG geographic authority order, `allow_ballpark: true`;
+/// explicit PROJ `+axis=` projected orientations apply unconditionally, matching PROJ/`terrio`).
 pub fn Transform.new(src: Crs, dst: Crs) -> Transform {
     Transform.with_options(src, dst, TransformOptions.default())
 }
 
-/// Create a coordinate transformation with explicit axis-order options.
+/// Create a coordinate transformation with explicit axis-order and ballpark options.
 pub fn Transform.with_options(src: Crs, dst: Crs, opts: TransformOptions) -> Transform {
-    Transform { src: src.clone(), dst: dst.clone(), always_xy: opts.always_xy }
+    Transform {
+        src: src.clone()
+        dst: dst.clone()
+        always_xy: opts.always_xy
+        allow_ballpark: opts.allow_ballpark
+    }
 }
 
 /// Build a coordinate transformation directly from two CRS strings (decompressing the catalog at most once).
@@ -978,8 +1035,8 @@ priv fn crs_to_geodetic_rad(c: Crs, x_in: f64, y_in: f64, z_in: f64) -> terrio_c
         return terrio_crs.datum.Vec3 { x: g.x + c.pm_rad, y: g.y, z: g.z }
     }
     if c.is_geographic {
-        let lon = terrio_crs.math.deg_to_rad(x_in) + c.pm_rad
-        let lat = terrio_crs.math.deg_to_rad(y_in)
+        let lon = terrio_crs.math.deg_to_rad(x_in * c.to_deg) + c.pm_rad
+        let lat = terrio_crs.math.deg_to_rad(y_in * c.to_deg)
         return terrio_crs.datum.Vec3 { x: lon, y: lat, z }
     }
     // Explicit PROJ +axis= orientations (e.g. +axis=wsu on EPSG:2054) are part of the projected CRS
@@ -1015,8 +1072,8 @@ priv fn geodetic_rad_to_crs(c: Crs, lon_in: f64, lat: f64, z_in: f64) -> terrio_
     }
     if c.is_geographic {
         return terrio_crs.proj.Point3 {
-            x: terrio_crs.math.rad_to_deg(terrio_crs.math.adjlon(lon))
-            y: terrio_crs.math.rad_to_deg(lat)
+            x: terrio_crs.math.rad_to_deg(terrio_crs.math.adjlon(lon)) / c.to_deg
+            y: terrio_crs.math.rad_to_deg(lat) / c.to_deg
             z: z_out
         }
     }
@@ -1047,7 +1104,13 @@ priv fn op_score(op: terrio_crs.datum.DatumOp) -> f64 {
 /// Follows PROJ/GDAL area-of-use and accuracy ranking: most accurate (smallest accuracy value
 /// in metres) non-offshore matching op, then most accurate offshore matching op. When no op's
 /// bounds contain the point, falls back to the first non-grid op (matching PROJ behavior).
-priv fn select_op_index(ops: Vec<terrio_crs.datum.DatumOp>, lon_deg: f64, lat_deg: f64) -> Option<u64> {
+/// Ballpark operations are skipped when `allow_ballpark` is `false`.
+priv fn select_op_index(
+    ops: Vec<terrio_crs.datum.DatumOp>,
+    lon_deg: f64,
+    lat_deg: f64,
+    allow_ballpark: bool,
+) -> Option<u64> {
     let best_onshore: Option<u64> = .None
     let best_onshore_score = std.f64.INFINITY
     let best_offshore: Option<u64> = .None
@@ -1055,7 +1118,7 @@ priv fn select_op_index(ops: Vec<terrio_crs.datum.DatumOp>, lon_deg: f64, lat_de
     let fallback: Option<u64> = .None
     for i in 0u64..ops.len() {
         let op = ops[i]
-        if op.has_grid {
+        if op.has_grid || (!allow_ballpark && op.ballpark) {
             continue
         }
         if fallback.is_none() {
@@ -1087,6 +1150,12 @@ priv fn same_datum(src: Crs, dst: Crs) -> bool {
     if src.datum_code != 0 && dst.datum_code != 0 {
         return src.datum_code == dst.datum_code
     }
+    if src.grid_ops.len() > 0 || dst.grid_ops.len() > 0 {
+        return false
+    }
+    if (src.datum_code != 0 && src.datum_code != 6326) || (dst.datum_code != 0 && dst.datum_code != 6326) {
+        return false
+    }
     src.ops.len() == 0 && dst.ops.len() == 0
 }
 
@@ -1095,13 +1164,19 @@ priv fn apply_datum_leg(
     cur: terrio_crs.datum.Vec3,
     epoch: Option<f64>,
     reverse: bool,
+    allow_ballpark: bool,
 ) -> terrio_crs.datum.Vec3 fails { terrio_crs.proj.CrsError } {
     if c.ops.len() > 0 {
         let lon_deg = terrio_crs.math.rad_to_deg(terrio_crs.math.adjlon(cur.x))
         let lat_deg = terrio_crs.math.rad_to_deg(cur.y)
-        let .Some(idx) = select_op_index(c.ops, lon_deg, lat_deg) else {
+        let .Some(idx) = select_op_index(c.ops, lon_deg, lat_deg, allow_ballpark) else {
+            let reason = if !allow_ballpark {
+                "only grid-based or ballpark shifts exist and allow_ballpark is false"
+            } else {
+                "grid-based shifts are not implemented"
+            }
             fail terrio_crs.proj.CrsError {
-                message: "no supported non-grid datum transformation for ${c.name} (grid-based shifts are not implemented)"
+                message: "no supported datum transformation for ${c.name} ($reason)"
             }
         }
         let .Some(next) = terrio_crs.datum.DatumOp.apply(c.ops[idx], cur, epoch, reverse) else {
@@ -1136,8 +1211,8 @@ priv fn transform_inner(
     let cur = crs_to_geodetic_rad(tf.src, x, y, z_in)?
 
     if !same_datum(tf.src, tf.dst) {
-        cur = apply_datum_leg(tf.src, cur, epoch, false)?
-        cur = apply_datum_leg(tf.dst, cur, epoch, true)?
+        cur = apply_datum_leg(tf.src, cur, epoch, false, tf.allow_ballpark)?
+        cur = apply_datum_leg(tf.dst, cur, epoch, true, tf.allow_ballpark)?
     }
 
     let out = geodetic_rad_to_crs(tf.dst, cur.x, cur.y, cur.z)?
@@ -1267,7 +1342,12 @@ pub fn Transform.transform_bounds_densified(
     }
 
     if !tf.src.is_geographic && !tf.src.is_geocentric && tf.dst.is_geographic {
-        let rev = Transform { src: tf.dst.clone(), dst: tf.src.clone(), always_xy: tf.always_xy }
+        let rev = Transform {
+            src: tf.dst.clone()
+            dst: tf.src.clone()
+            always_xy: tf.always_xy
+            allow_ballpark: tf.allow_ballpark
+        }
         let poles: [f64; 2] = [90.0, -90.0]
         for pi in 0u64..2 {
             let pole_lat = poles[pi]

@@ -128,5 +128,7 @@ test "wasm transform_4d validates buffer size, invalid EPSG, and transforms 4D c
     let out: [f64; 3] = [0.0, 0.0, 0.0]
     assert transform_4d(9999999, 4326, 0.0, 0.0, 0.0, 2020.0, mut out) == -2
     assert transform_4d(4326, 4978, -122.4194, 37.7749, 100.0, 2020.0, mut out) == 0
-    assert std.f64.is_finite(out[0]) && std.f64.is_finite(out[1]) && std.f64.is_finite(out[2])
+    assert std.f64.abs(out[0] - (-2706217.2222113274)) < 1e-3
+    assert std.f64.abs(out[1] - (-4261126.212610306)) < 1e-3
+    assert std.f64.abs(out[2] - 3885786.746108166) < 1e-3
 }

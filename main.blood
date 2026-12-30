@@ -204,12 +204,15 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
             return 2
         }
         let info = try {
-            if args.len() == 2 {
-                let c = Crs.parse(args[1])?
-                format_crs_info(c)
-            } else {
+            let needs_catalog = false
+            for k in 1u64..args.len() {
+                if !args[k].trim().starts_with("+") {
+                    needs_catalog = true
+                }
+            }
+            let out = ""
+            if needs_catalog {
                 let cat = terrio_crs.epsg.EpsgCatalog.load()?
-                let out = ""
                 for k in 1u64..args.len() {
                     if k > 1 {
                         out.push("\n")
@@ -217,8 +220,16 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
                     let c = Crs.parse_with_catalog(cat, args[k])?
                     out.push(format_crs_info(c))
                 }
-                out
+            } else {
+                for k in 1u64..args.len() {
+                    if k > 1 {
+                        out.push("\n")
+                    }
+                    let c = Crs.from_proj(args[k])?
+                    out.push(format_crs_info(c))
+                }
             }
+            out
         } catch {
             terrio_crs.proj.CrsError { message } => {
                 std.sys.Stdio.eprintln("error: $message")
@@ -264,7 +275,11 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     }
     let src_spec = clean_args[0]
     let dst_spec = clean_args[2]
-    let tf = Transform.from_specs_with_options(src_spec, dst_spec, TransformOptions { always_xy }) catch {
+    let tf = Transform.from_specs_with_options(
+        src_spec,
+        dst_spec,
+        TransformOptions { always_xy, allow_ballpark: true },
+    ) catch {
         terrio_crs.proj.CrsError { message } => {
             std.sys.Stdio.eprintln("error: $message")
             return 1
@@ -285,7 +300,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
             }
         }
         let result = try {
-            if epoch_opt is .Some(_) {
+            if epoch_opt.is_some() {
                 transform_lines_with_epoch(tf, stdin_text, epoch_opt)?
             } else {
                 transform_lines(tf, stdin_text)?
