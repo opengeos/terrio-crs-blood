@@ -272,6 +272,20 @@ pub fn geodetic_from_wgs84(dst_ell: terrio_crs.math.Ell, h: Helmert, lon: f64, l
     .Some(from_cart(dst_ell, dst_xyz))
 }
 
+/// Build an explicit identity `DatumOp` (matching EPSG null-shift ops like WGS 84 / NAD83 / RGF93).
+pub fn DatumOp.identity(name: str) -> DatumOp {
+    DatumOp {
+        name: name.clone()
+        bounds: [-180.0, -90.0, 180.0, 90.0]
+        accuracy: 0.0
+        offshore: false
+        ballpark: false
+        keeps_height: false
+        has_grid: false
+        steps: []
+    }
+}
+
 /// Build a single `DatumOp` from a `+towgs84` Helmert shift.
 pub fn DatumOp.from_towgs84(src_ell: terrio_crs.math.Ell, h: Helmert) -> DatumOp {
     let steps: Vec<Step> = []

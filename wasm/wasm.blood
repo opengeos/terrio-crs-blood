@@ -19,8 +19,7 @@ pub fn transform_epsg(
         return -1
     }
     let pt = try {
-        let src = terrio_crs.Crs.from_epsg(src_epsg)?
-        let dst = terrio_crs.Crs.from_epsg(dst_epsg)?
+        let (src, dst) = terrio_crs.Crs.from_epsg_pair(src_epsg, dst_epsg)?
         let tf = terrio_crs.Transform.new(src, dst)
         terrio_crs.Transform.transform_3d(tf, x, y, z)?
     } catch {
@@ -82,8 +81,7 @@ pub fn transform_bounds(
         return -1
     }
     let res = try {
-        let src = terrio_crs.Crs.from_epsg(src_epsg)?
-        let dst = terrio_crs.Crs.from_epsg(dst_epsg)?
+        let (src, dst) = terrio_crs.Crs.from_epsg_pair(src_epsg, dst_epsg)?
         let tf = terrio_crs.Transform.new(src, dst)
         terrio_crs.Transform.transform_bounds(tf, terrio_crs.proj.Bounds2 { min_x, min_y, max_x, max_y })?
     } catch {
@@ -112,8 +110,7 @@ pub fn transform_4d(
         return -1
     }
     let pt = try {
-        let src = terrio_crs.Crs.from_epsg(src_epsg)?
-        let dst = terrio_crs.Crs.from_epsg(dst_epsg)?
+        let (src, dst) = terrio_crs.Crs.from_epsg_pair(src_epsg, dst_epsg)?
         let tf = terrio_crs.Transform.new(src, dst)
         terrio_crs.Transform.transform_4d(tf, x, y, z, epoch)?
     } catch {
@@ -123,4 +120,13 @@ pub fn transform_4d(
     out[1] = pt.y
     out[2] = pt.z
     0
+}
+
+test "wasm transform_4d validates buffer size, invalid EPSG, and transforms 4D coordinates" {
+    let small: [f64; 2] = [0.0, 0.0]
+    assert transform_4d(4326, 3857, -122.4194, 37.7749, 10.0, 2020.0, mut small) == -1
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    assert transform_4d(9999999, 4326, 0.0, 0.0, 0.0, 2020.0, mut out) == -2
+    assert transform_4d(4326, 4978, -122.4194, 37.7749, 100.0, 2020.0, mut out) == 0
+    assert std.f64.is_finite(out[0]) && std.f64.is_finite(out[1]) && std.f64.is_finite(out[2])
 }

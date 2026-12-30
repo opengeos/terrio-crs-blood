@@ -75,23 +75,27 @@ priv fn parse_bounds4(s: str) -> Option<[f64; 4]> {
     .Some([w, so, e, n])
 }
 
-priv fn parse_op_line(line: str) -> Option<terrio_crs.datum.DatumOp> {
+priv fn parse_op_line(line: str) -> terrio_crs.datum.DatumOp fails { terrio_crs.proj.CrsError } {
     // Format: O \t id \t bounds \t accuracy \t flags \t steps \t name
     let parts = line.split("\t")
     if parts.len() < 7 {
-        return .None
+        fail terrio_crs.proj.CrsError { message: "malformed EPSG datum operation record: fewer than 7 fields" }
     }
-    let .Some(bounds) = parse_bounds4(parts[2]) else { return .None }
+    let .Some(bounds) = parse_bounds4(parts[2]) else {
+        fail terrio_crs.proj.CrsError { message: "malformed bounds in EPSG datum operation ${parts[1]}" }
+    }
     let accuracy = (try std.num.parse_f64(parts[3])).ok() ?? -1.0
     let flags = parts[4]
-    let .Some(steps) = terrio_crs.datum.parse_steps(parts[5]) else { return .None }
+    let .Some(steps) = terrio_crs.datum.parse_steps(parts[5]) else {
+        fail terrio_crs.proj.CrsError { message: "unsupported step in EPSG datum operation ${parts[1]} (${parts[6]})" }
+    }
     let has_grid = false
     for st in steps {
         if st is .GridPending { .. } {
             has_grid = true
         }
     }
-    .Some(terrio_crs.datum.DatumOp {
+    terrio_crs.datum.DatumOp {
         name: parts[6].clone()
         bounds
         accuracy
@@ -100,7 +104,7 @@ priv fn parse_op_line(line: str) -> Option<terrio_crs.datum.DatumOp> {
         keeps_height: flags.contains("z")
         has_grid
         steps
-    })
+    }
 }
 
 priv fn parse_crs_line(code: u32, line: str) -> Option<EpsgRecord> {
@@ -127,14 +131,21 @@ priv fn parse_crs_line(code: u32, line: str) -> Option<EpsgRecord> {
 }
 
 priv fn parse_vert_line(code: u32, line: str) -> Option<VerticalRecord> {
-    // Format: V \t code \t name \t datum \t to_meter \t down
+    // Format: V \t code \t name \t datum \t to_meter \t up|down
     let parts = line.split("\t")
     if parts.len() < 6 {
         return .None
     }
     let datum = try_parse_u32(parts[3]) ?? 0
-    let to_meter = (try std.num.parse_f64(parts[4])).ok() ?? 1.0
-    let down = parts[5] == "1"
+    let .Ok(to_meter) = try std.num.parse_f64(parts[4]) else { return .None }
+    if !std.f64.is_finite(to_meter) || to_meter <= 0.0 {
+        return .None
+    }
+    let down = match parts[5] {
+        "down" => true
+        "up" => false
+        _ => return .None
+    }
     .Some(VerticalRecord {
         code
         name: parts[2].clone()
@@ -222,7 +233,7 @@ pub fn EpsgCatalog.lookup_compound(cat: EpsgCatalog, code: u32) -> Option<Compou
     parse_comp_line(code, line.to_owned())
 }
 
-pub fn EpsgCatalog.resolve_ops(cat: EpsgCatalog, ids_csv: str) -> Vec<terrio_crs.datum.DatumOp> {
+pub fn EpsgCatalog.resolve_ops(cat: EpsgCatalog, ids_csv: str) -> Vec<terrio_crs.datum.DatumOp> fails { terrio_crs.proj.CrsError } {
     let out: Vec<terrio_crs.datum.DatumOp> = []
     if ids_csv.is_empty() {
         return out
@@ -232,12 +243,14 @@ pub fn EpsgCatalog.resolve_ops(cat: EpsgCatalog, ids_csv: str) -> Vec<terrio_crs
         if t.is_empty() {
             continue
         }
-        let .Some(id) = try_parse_u32(t) else { continue }
-        if cat.op_lines.get_view(id) is .Some(op_line) {
-            if parse_op_line(op_line.to_owned()) is .Some(op) {
-                out.push(move op)
-            }
+        let .Some(id) = try_parse_u32(t) else {
+            fail terrio_crs.proj.CrsError { message: "invalid EPSG datum operation id: $t" }
         }
+        let .Some(op_line) = cat.op_lines.get_view(id) else {
+            fail terrio_crs.proj.CrsError { message: "missing EPSG datum operation id: $id" }
+        }
+        let op = parse_op_line(op_line.to_owned())?
+        out.push(move op)
     }
     out
 }
@@ -264,10 +277,7 @@ priv fn collect_id_set(ids_csv: str, mut wanted: Set<u32>) {
     }
 }
 
-/// Fast single-code lookup directly from the decompressed EPSG stream.
-/// Supports both regular CRSs (`C`) and compound CRSs (`K` = horizontal `C` + vertical `V`).
-pub fn lookup_single(code: u32) -> Option<SingleLookup> fails { terrio_crs.proj.CrsError } {
-    let text = decompress_table_text()?
+priv fn lookup_from_text(text: str, code: u32) -> Option<SingleLookup> fails { terrio_crs.proj.CrsError } {
     let c_prefix = "C\t$code\t"
     let k_prefix = "K\t$code\t"
     let found_c: Option<EpsgRecord> = .None
@@ -331,9 +341,8 @@ pub fn lookup_single(code: u32) -> Option<SingleLookup> fails { terrio_crs.proj.
             let kv: view str = line[2..tab2]
             let .Some(id) = try_parse_u32(kv.to_owned()) else { continue }
             if wanted.contains(id) {
-                if parse_op_line(line) is .Some(op) {
-                    op_map.insert(id, move op)
-                }
+                let op = parse_op_line(line)?
+                op_map.insert(id, move op)
             }
         }
     }
@@ -342,23 +351,42 @@ pub fn lookup_single(code: u32) -> Option<SingleLookup> fails { terrio_crs.proj.
     for tok in rec.op_ids.split(",") {
         let t = tok.trim()
         if !t.is_empty() {
-            if try_parse_u32(t) is .Some(id) {
-                if op_map.get_view(id) is .Some(op) {
-                    ops.push(op.to_owned())
-                }
+            let .Some(id) = try_parse_u32(t) else {
+                fail terrio_crs.proj.CrsError { message: "invalid EPSG datum operation id: $t" }
             }
+            let .Some(op) = op_map.get_view(id) else {
+                fail terrio_crs.proj.CrsError { message: "missing EPSG datum operation id: $id" }
+            }
+            ops.push(op.to_owned())
         }
     }
     let grid_ops: Vec<terrio_crs.datum.DatumOp> = []
     for tok in rec.grid_ids.split(",") {
         let t = tok.trim()
         if !t.is_empty() {
-            if try_parse_u32(t) is .Some(id) {
-                if op_map.get_view(id) is .Some(op) {
-                    grid_ops.push(op.to_owned())
-                }
+            let .Some(id) = try_parse_u32(t) else {
+                fail terrio_crs.proj.CrsError { message: "invalid EPSG datum operation id: $t" }
             }
+            let .Some(op) = op_map.get_view(id) else {
+                fail terrio_crs.proj.CrsError { message: "missing EPSG datum operation id: $id" }
+            }
+            grid_ops.push(op.to_owned())
         }
     }
     .Some(SingleLookup { record: rec, ops, grid_ops, vertical: vert_rec })
+}
+
+/// Fast single-code lookup directly from the decompressed EPSG stream.
+/// Supports both regular CRSs (`C`) and compound CRSs (`K` = horizontal `C` + vertical `V`).
+pub fn lookup_single(code: u32) -> Option<SingleLookup> fails { terrio_crs.proj.CrsError } {
+    let text = decompress_table_text()?
+    lookup_from_text(text, code)?
+}
+
+/// Look up two EPSG codes with a single zstd decompression of the embedded catalog.
+pub fn lookup_pair(code1: u32, code2: u32) -> (Option<SingleLookup>, Option<SingleLookup>) fails { terrio_crs.proj.CrsError } {
+    let text = decompress_table_text()?
+    let r1 = lookup_from_text(text, code1)?
+    let r2 = lookup_from_text(text, code2)?
+    (r1, r2)
 }
