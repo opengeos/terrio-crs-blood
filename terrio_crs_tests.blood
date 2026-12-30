@@ -2183,6 +2183,28 @@ test "CodeRabbit fixes: rotated-pole exports, IAU +geoc/+axis, vgridshift multip
     assert_near(p_rot_neu.x, p_orig.y, 1e-8)
     assert_near(p_rot_neu.y, p_orig.x, 1e-8)
 
+    // Projected ob_tran round-trips through WKT1, WKT2, and PROJJSON
+    let obm_crs = Crs.from_proj("+proj=ob_tran +o_proj=moll +o_lat_p=45 +o_lon_p=0 +lon_0=10 +datum=WGS84")?
+    let obm_w1 = Crs.parse(Crs.to_wkt1(obm_crs))?
+    let obm_w2 = Crs.parse(Crs.to_wkt2(obm_crs))?
+    let obm_pj = Crs.parse(Crs.to_projjson(obm_crs))?
+    assert Crs.equivalent(obm_crs, obm_w1)
+    assert Crs.equivalent(obm_crs, obm_w2)
+    assert Crs.equivalent(obm_crs, obm_pj)
+
+    // WKT1 GEOGCS with non-ob_tran EXTENSION["PROJ4"] preserves AXIS order and AUTHORITY EPSG
+    let geog_ext = "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],EXTENSION[\"PROJ4\",\"+proj=longlat +datum=WGS84 +no_defs\"],AUTHORITY[\"EPSG\",\"4326\"]]"
+    let c_geog_ext = Crs.parse(geog_ext)?
+    assert c_geog_ext.epsg == .Some(4326)
+    assert c_geog_ext.north_east_axes
+
+    // Vandg.inv returns None (not Some(NaN)) on out-of-domain input
+    let vg_proj = terrio_crs.proj.Vandg.new(terrio_crs.math.Ell.wgs84(), false)
+    let vg_bad = terrio_crs.proj.Vandg.inv(vg_proj, 1e9, 1e9)
+    if vg_bad is .Some(p) {
+        assert std.f64.is_finite(p.x) && std.f64.is_finite(p.y)
+    }
+
     // 2. IAU +geoc and +axis=nwu match terrio v0.16.1
     let tf_mars_geo = Transform.from_specs("IAU:49902", "IAU:49901")?
     let p_mg = Transform.transform_2d(tf_mars_geo, 10.0, 45.0)?

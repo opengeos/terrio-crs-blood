@@ -513,13 +513,28 @@ priv fn parse_projjson_explicit(cur: std.json.Cursor, kind: str, depth: u64) -> 
                 fail terrio_crs.proj.CrsError { message: "PROJJSON conversion missing `method`" }
             }
             let mname = ((try meth.opt_str("name")).ok() ?? .None) ?? ""
-            let .Some(pname) = method_to_proj(mname) else {
-                fail terrio_crs.proj.CrsError { message: "PROJJSON: unsupported method `$mname`" }
+            let ob_tran_inner: Option<str> = if mname.starts_with("PROJ ob_tran o_proj=") {
+                let tail: view str = mname[20..]
+                .Some(tail.trim())
+            } else {
+                .None
+            }
+            let pname = if ob_tran_inner.is_some() {
+                "ob_tran"
+            } else {
+                let .Some(pn) = method_to_proj(mname) else {
+                    fail terrio_crs.proj.CrsError { message: "PROJJSON: unsupported method `$mname`" }
+                }
+                pn
             }
             let .Ok(.Some(bc)) = try cur.opt_field("base_crs") else {
                 fail terrio_crs.proj.CrsError { message: "PROJJSON: ProjectedCRS missing `base_crs`" }
             }
-            let spec = "+proj=$pname"
+            let spec = if ob_tran_inner is .Some(inner) {
+                "+proj=ob_tran +o_proj=$inner"
+            } else {
+                "+proj=$pname"
+            }
             let mnorm = norm(mname)
             let base_geog_crs: Option<terrio_crs.Crs> = if cursor_epsg_id(bc) is .Some(gc) {
                 if (try terrio_crs.Crs.from_epsg(gc)) is .Ok(bgc) { .Some(bgc) } else { .None }
@@ -574,6 +589,8 @@ priv fn parse_projjson_explicit(cur: std.json.Cursor, kind: str, depth: u64) -> 
                             push_num(mut spec, "lat_0", val * read_param_unit(elem, "angle")?)
                             has_lat_0 = true
                         }
+                        "olatp" => push_num(mut spec, "o_lat_p", val * read_param_unit(elem, "angle")?)
+                        "olonp" => push_num(mut spec, "o_lon_p", val * read_param_unit(elem, "angle")?)
                         "longitudeofnaturalorigin" | "longitudeoffalseorigin" | "longitudeoforigin" | "centralmeridian" =>
                             push_num(mut spec, "lon_0", val * read_param_unit(elem, "angle")?)
                         "longitudeofprojectioncentre" =>
@@ -916,6 +933,15 @@ priv fn projjson_params(c: terrio_crs.Crs, method: str) -> str {
             first = push_pj_param(mut out, first, "Longitude of natural origin", lon0, deg)
             if p.h is .Some(hv) { first = push_pj_param(mut out, first, "Satellite height", hv, metre) }
         }
+        "ob_tran" => {
+            if c.proj is .ObTran(ob) {
+                let olat = terrio_crs.math.rad_to_deg(std.f64.atan2(ob.rot.sphip, ob.rot.cphip))
+                let olon = terrio_crs.math.rad_to_deg(ob.rot.lamp)
+                first = push_pj_param(mut out, first, "o_lat_p", olat, deg)
+                first = push_pj_param(mut out, first, "o_lon_p", olon, deg)
+            }
+            first = push_pj_param(mut out, first, "Longitude of natural origin", lon0, deg)
+        }
         _ => {
             first = push_pj_param(mut out, first, "Longitude of natural origin", lon0, deg)
         }
@@ -1039,7 +1065,12 @@ pub fn to_projjson(c: terrio_crs.Crs) -> str {
         "{$top_prefix\"type\":\"GeodeticCRS\",\"name\":$jname,\"datum\":$datum_json,\"coordinate_system\":{\"subtype\":\"Cartesian\",\"axis\":[{\"name\":\"Geocentric X\",\"abbreviation\":\"X\",\"direction\":\"geocentricX\",\"unit\":$ujson},{\"name\":\"Geocentric Y\",\"abbreviation\":\"Y\",\"direction\":\"geocentricY\",\"unit\":$ujson},{\"name\":\"Geocentric Z\",\"abbreviation\":\"Z\",\"direction\":\"geocentricZ\",\"unit\":$ujson}]}$id_json}"
     } else {
         let mshort = terrio_crs.proj.Projection.method_name(c.proj)
-        let method = json_str(terrio_crs.wkt.ogc_method_name(mshort, c.params))
+        let method = if c.proj is .ObTran(ob) {
+            let inner_m = terrio_crs.proj.Projection.method_name(ob.link.get())
+            json_str("PROJ ob_tran o_proj=$inner_m")
+        } else {
+            json_str(terrio_crs.wkt.ogc_method_name(mshort, c.params))
+        }
         let params = projjson_params(c, mshort)
         let unit_json = linear_unit_json(c.to_meter)
         let proj_id = if c.vertical.is_some() { "" } else { id_json.clone() }

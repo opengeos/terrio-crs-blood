@@ -271,6 +271,9 @@ pub fn Vandg.inv(vg: Vandg, x_in: f64, y_in: f64) -> Option<Point2> {
     let c2 = (c1 + PISQ * (r - 3.0 * y2)) / c3
     let c0 = terrio_crs.math.PI * ay
     let al = c1 / c3 - THIRD * c2 * c2
+    if !(al < 0.0) {
+        return .None
+    }
     let m = 2.0 * std.f64.sqrt(-THIRD * al)
     let d0 = C2_27 * c2 * c2 * c2 + (c0 * c0 - THIRD * c2 * c1) / c3
     let al_m = al * m
