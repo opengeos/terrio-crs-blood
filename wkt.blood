@@ -970,19 +970,19 @@ priv fn parse_wkt_explicit(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.p
                             fail terrio_crs.proj.CrsError { message: "WKT2 DERIVINGCONVERSION parameter must be finite" }
                         }
                         let ang_deg = pval * (wkt_angle_factor_deg(pn)? ?? 1.0)
-                        if pkey == "o_lat_p" {
+                        if pkey == "o_lat_p" || pkey == "grid north pole latitude" || pkey == "latitude of north pole" {
                             o_lat_p = terrio_crs.math.deg_to_rad(ang_deg)
                             has_rot = true
-                        } else if pkey == "o_lon_p" {
+                        } else if pkey == "o_lon_p" || pkey == "grid north pole longitude" || pkey == "longitude of north pole" {
                             o_lon_p = terrio_crs.math.deg_to_rad(ang_deg)
                             has_rot = true
-                        } else if pkey == "lon_0" {
+                        } else if pkey == "lon_0" || pkey == "north pole grid longitude" {
                             lon_0 = terrio_crs.math.deg_to_rad(ang_deg)
                         }
                     }
                 }
                 if !has_rot {
-                    fail terrio_crs.proj.CrsError { message: "WKT2 DERIVINGCONVERSION missing rotated pole parameters" }
+                    fail terrio_crs.proj.CrsError { message: "WKT2 DERIVINGCONVERSION unsupported method or missing rotated pole parameters (o_lat_p/o_lon_p)" }
                 }
                 let rot = terrio_crs.proj.Rotation.from_pole(o_lon_p, o_lat_p)
                 return terrio_crs.Crs {

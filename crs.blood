@@ -838,6 +838,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
                 fail terrio_crs.proj.CrsError { message: "+proj=ob_tran requires +o_lat_p, +o_alpha, or +o_lat_1/+o_lat_2" }
             }
             if o_proj == "longlat" || o_proj == "latlong" {
+                let (swap_xy, neg_x, neg_y) = parse_axis_spec(axis_spec)?
                 Crs {
                     name: spec.clone()
                     epsg: .None
@@ -861,10 +862,10 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
                     is_geocentric: false
                     is_three_d: false
                     is_dynamic: false
-                    north_east_axes: false
-                    axis_swap_xy: false
-                    axis_neg_x: false
-                    axis_neg_y: false
+                    north_east_axes: swap_xy && !neg_x
+                    axis_swap_xy: swap_xy
+                    axis_neg_x: neg_x
+                    axis_neg_y: neg_y
                     is_geocentric_lat: false
                     rotated_pole: .Some(rot)
                 }
@@ -1684,7 +1685,7 @@ priv fn apply_datum_leg(
             let reason = if !allow_ballpark {
                 "only grid-based or ballpark shifts exist and allow_ballpark is false"
             } else {
-                "no matching shift grid loaded; supply --grid-dir"
+                "no supported non-grid datum operation available"
             }
             fail terrio_crs.proj.CrsError {
                 message: "no supported datum transformation for ${c.name} ($reason)"
@@ -1698,7 +1699,7 @@ priv fn apply_datum_leg(
     }
     if c.grid_ops.len() > 0 {
         fail terrio_crs.proj.CrsError {
-            message: "no supported datum transformation for ${c.name} (no matching shift grid loaded; supply --grid-dir)"
+            message: "no supported datum transformation for ${c.name} (matching shift grid not loaded)"
         }
     }
     if c.datum_code != 0 && c.datum_code != 6326 {

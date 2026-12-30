@@ -2177,6 +2177,11 @@ test "CodeRabbit fixes: rotated-pole exports, IAU +geoc/+axis, vgridshift multip
     assert_near(p_w2.y, p_orig.y, 1e-8)
     assert_near(p_pj.x, p_orig.x, 1e-8)
     assert_near(p_pj.y, p_orig.y, 1e-8)
+    // ob_tran +o_proj=longlat honors explicit +axis=neu
+    let rot_neu = Crs.from_proj("+proj=ob_tran +o_proj=longlat +o_lat_p=39.25 +o_lon_p=0 +lon_0=18 +R=6371229 +axis=neu")?
+    let p_rot_neu = Transform.transform_2d(Transform.new(wgs, rot_neu), 10.0, 50.0)?
+    assert_near(p_rot_neu.x, p_orig.y, 1e-8)
+    assert_near(p_rot_neu.y, p_orig.x, 1e-8)
 
     // 2. IAU +geoc and +axis=nwu match terrio v0.16.1
     let tf_mars_geo = Transform.from_specs("IAU:49902", "IAU:49901")?
