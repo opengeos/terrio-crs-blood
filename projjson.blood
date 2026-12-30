@@ -686,6 +686,32 @@ priv fn linear_unit_json(to_meter: f64) -> str {
     }
 }
 
+priv fn wrap_projjson_bound(schema: str, source_json: str, tw: [f64; 7]) -> str {
+    let target_json = "{\"type\":\"GeographicCRS\",\"name\":\"WGS 84\",\"datum\":{\"type\":\"GeodeticReferenceFrame\",\"name\":\"World Geodetic System 1984\",\"ellipsoid\":{\"name\":\"WGS 84\",\"semi_major_axis\":6378137,\"inverse_flattening\":298.257223563}},\"coordinate_system\":{\"subtype\":\"ellipsoidal\",\"axis\":[{\"name\":\"Geodetic latitude\",\"abbreviation\":\"Lat\",\"direction\":\"north\",\"unit\":\"degree\"},{\"name\":\"Geodetic longitude\",\"abbreviation\":\"Lon\",\"direction\":\"east\",\"unit\":\"degree\"}]},\"id\":{\"authority\":\"EPSG\",\"code\":4326}}"
+    let dx = fmt_jnum(tw[0])
+    let dy = fmt_jnum(tw[1])
+    let dz = fmt_jnum(tw[2])
+    let is_3p = tw[3] == 0.0 && tw[4] == 0.0 && tw[5] == 0.0 && tw[6] == 0.0
+    let tr_json = if is_3p {
+        "{\"type\":\"Transformation\",\"name\":\"Transformation to WGS84\",\"method\":{\"name\":\"Geocentric translations (geog2D domain)\",\"id\":{\"authority\":\"EPSG\",\"code\":9603}},\"parameters\":[{\"name\":\"X-axis translation\",\"value\":$dx,\"unit\":\"metre\"},{\"name\":\"Y-axis translation\",\"value\":$dy,\"unit\":\"metre\"},{\"name\":\"Z-axis translation\",\"value\":$dz,\"unit\":\"metre\"}]}"
+    } else {
+        let rx = fmt_jnum(tw[3])
+        let ry = fmt_jnum(tw[4])
+        let rz = fmt_jnum(tw[5])
+        let ds = fmt_jnum(tw[6])
+        "{\"type\":\"Transformation\",\"name\":\"Transformation to WGS84\",\"method\":{\"name\":\"Position Vector transformation (geog2D domain)\",\"id\":{\"authority\":\"EPSG\",\"code\":9606}},\"parameters\":[{\"name\":\"X-axis translation\",\"value\":$dx,\"unit\":\"metre\"},{\"name\":\"Y-axis translation\",\"value\":$dy,\"unit\":\"metre\"},{\"name\":\"Z-axis translation\",\"value\":$dz,\"unit\":\"metre\"},{\"name\":\"X-axis rotation\",\"value\":$rx,\"unit\":\"arc-second\"},{\"name\":\"Y-axis rotation\",\"value\":$ry,\"unit\":\"arc-second\"},{\"name\":\"Z-axis rotation\",\"value\":$rz,\"unit\":\"arc-second\"},{\"name\":\"Scale difference\",\"value\":$ds,\"unit\":\"parts per million\"}]}"
+    }
+    "{$schema,\"type\":\"BoundCRS\",\"source_crs\":$source_json,\"target_crs\":$target_json,\"transformation\":$tr_json}"
+}
+
+priv fn vertical_crs_json(v: terrio_crs.VerticalSpec) -> str {
+    let vname = json_str(v.name)
+    let vdir = if v.down { "\"down\"" } else { "\"up\"" }
+    let vunit = linear_unit_json(v.to_meter)
+    let vid = if v.code != 0 { ",\"id\":{\"authority\":\"EPSG\",\"code\":${v.code}}" } else { "" }
+    "{\"type\":\"VerticalCRS\",\"name\":$vname,\"datum\":{\"type\":\"VerticalReferenceFrame\",\"name\":$vname},\"coordinate_system\":{\"subtype\":\"vertical\",\"axis\":[{\"name\":\"Gravity-related height\",\"abbreviation\":\"H\",\"direction\":$vdir,\"unit\":$vunit}]}$vid}"
+}
+
 /// Export a `Crs` as a PROJJSON v0.7 string.
 pub fn to_projjson(c: terrio_crs.Crs) -> str {
     let schema = "\"$$schema\":\"https://proj.org/schemas/v0.7/projjson.schema.json\""
@@ -708,33 +734,45 @@ pub fn to_projjson(c: terrio_crs.Crs) -> str {
     } else {
         ""
     }
-    if c.is_geographic {
+    let core = if c.is_geographic {
         let ang_json = if std.f64.abs(c.to_deg - 1.0) > 1e-12 {
             let cf = fmt_jnum(c.to_deg * terrio_crs.math.DEG_TO_RAD)
             "{\"type\":\"AngularUnit\",\"name\":\"custom\",\"conversion_factor\":$cf}"
         } else {
             "\"degree\""
         }
-        return "{$schema,\"type\":\"GeographicCRS\",\"name\":$jname,\"datum\":{\"type\":\"GeodeticReferenceFrame\",\"name\":$jname,\"ellipsoid\":$ell_json}$pm_json,\"coordinate_system\":{\"subtype\":\"ellipsoidal\",\"axis\":[{\"name\":\"Geodetic latitude\",\"abbreviation\":\"Lat\",\"direction\":\"north\",\"unit\":$ang_json},{\"name\":\"Geodetic longitude\",\"abbreviation\":\"Lon\",\"direction\":\"east\",\"unit\":$ang_json}]}$id_json}"
-    }
-    if c.is_geocentric {
+        let geog_id = if c.vertical.is_some() {
+            if c.geog_code != 0 { ",\"id\":{\"authority\":\"EPSG\",\"code\":${c.geog_code}}" } else { "" }
+        } else {
+            id_json.clone()
+        }
+        let geog_json = "{$schema,\"type\":\"GeographicCRS\",\"name\":$jname,\"datum\":{\"type\":\"GeodeticReferenceFrame\",\"name\":$jname,\"ellipsoid\":$ell_json}$pm_json,\"coordinate_system\":{\"subtype\":\"ellipsoidal\",\"axis\":[{\"name\":\"Geodetic latitude\",\"abbreviation\":\"Lat\",\"direction\":\"north\",\"unit\":$ang_json},{\"name\":\"Geodetic longitude\",\"abbreviation\":\"Lon\",\"direction\":\"east\",\"unit\":$ang_json}]}$geog_id}"
+        if c.vertical is .Some(v) {
+            let vert_json = vertical_crs_json(v)
+            "{$schema,\"type\":\"CompoundCRS\",\"name\":$jname,\"components\":[$geog_json,$vert_json]$id_json}"
+        } else {
+            geog_json
+        }
+    } else if c.is_geocentric {
         let ujson = linear_unit_json(c.to_meter)
-        return "{$schema,\"type\":\"GeodeticCRS\",\"name\":$jname,\"datum\":{\"type\":\"GeodeticReferenceFrame\",\"name\":$jname,\"ellipsoid\":$ell_json}$pm_json,\"coordinate_system\":{\"subtype\":\"Cartesian\",\"axis\":[{\"name\":\"Geocentric X\",\"abbreviation\":\"X\",\"direction\":\"geocentricX\",\"unit\":$ujson},{\"name\":\"Geocentric Y\",\"abbreviation\":\"Y\",\"direction\":\"geocentricY\",\"unit\":$ujson},{\"name\":\"Geocentric Z\",\"abbreviation\":\"Z\",\"direction\":\"geocentricZ\",\"unit\":$ujson}]}$id_json}"
-    }
-    let mshort = terrio_crs.proj.Projection.method_name(c.proj)
-    let method = json_str(terrio_crs.wkt.ogc_method_name(mshort, c.params))
-    let params = projjson_params(c, mshort)
-    let unit_json = linear_unit_json(c.to_meter)
-    let proj_id = if c.vertical.is_some() { "" } else { id_json }
-    let proj_json = "{$schema,\"type\":\"ProjectedCRS\",\"name\":$jname,\"base_crs\":{\"type\":\"GeographicCRS\",\"name\":$jname,\"datum\":{\"type\":\"GeodeticReferenceFrame\",\"name\":$jname,\"ellipsoid\":$ell_json}$pm_json,\"coordinate_system\":{\"subtype\":\"ellipsoidal\",\"axis\":[{\"name\":\"Geodetic latitude\",\"abbreviation\":\"Lat\",\"direction\":\"north\",\"unit\":\"degree\"},{\"name\":\"Geodetic longitude\",\"abbreviation\":\"Lon\",\"direction\":\"east\",\"unit\":\"degree\"}]}},\"conversion\":{\"name\":$jname,\"method\":{\"name\":$method},\"parameters\":[$params]},\"coordinate_system\":{\"subtype\":\"Cartesian\",\"axis\":[{\"name\":\"Easting\",\"abbreviation\":\"E\",\"direction\":\"east\",\"unit\":$unit_json},{\"name\":\"Northing\",\"abbreviation\":\"N\",\"direction\":\"north\",\"unit\":$unit_json}]}$proj_id}"
-    if c.vertical is .Some(v) {
-        let vname = json_str(v.name)
-        let vdir = if v.down { "\"down\"" } else { "\"up\"" }
-        let vunit = linear_unit_json(v.to_meter)
-        let vid = if v.code != 0 { ",\"id\":{\"authority\":\"EPSG\",\"code\":${v.code}}" } else { "" }
-        let vert_json = "{\"type\":\"VerticalCRS\",\"name\":$vname,\"datum\":{\"type\":\"VerticalReferenceFrame\",\"name\":$vname},\"coordinate_system\":{\"subtype\":\"vertical\",\"axis\":[{\"name\":\"Gravity-related height\",\"abbreviation\":\"H\",\"direction\":$vdir,\"unit\":$vunit}]}$vid}"
-        "{$schema,\"type\":\"CompoundCRS\",\"name\":$jname,\"components\":[$proj_json,$vert_json]$id_json}"
+        "{$schema,\"type\":\"GeodeticCRS\",\"name\":$jname,\"datum\":{\"type\":\"GeodeticReferenceFrame\",\"name\":$jname,\"ellipsoid\":$ell_json}$pm_json,\"coordinate_system\":{\"subtype\":\"Cartesian\",\"axis\":[{\"name\":\"Geocentric X\",\"abbreviation\":\"X\",\"direction\":\"geocentricX\",\"unit\":$ujson},{\"name\":\"Geocentric Y\",\"abbreviation\":\"Y\",\"direction\":\"geocentricY\",\"unit\":$ujson},{\"name\":\"Geocentric Z\",\"abbreviation\":\"Z\",\"direction\":\"geocentricZ\",\"unit\":$ujson}]}$id_json}"
     } else {
-        proj_json
+        let mshort = terrio_crs.proj.Projection.method_name(c.proj)
+        let method = json_str(terrio_crs.wkt.ogc_method_name(mshort, c.params))
+        let params = projjson_params(c, mshort)
+        let unit_json = linear_unit_json(c.to_meter)
+        let proj_id = if c.vertical.is_some() { "" } else { id_json.clone() }
+        let proj_json = "{$schema,\"type\":\"ProjectedCRS\",\"name\":$jname,\"base_crs\":{\"type\":\"GeographicCRS\",\"name\":$jname,\"datum\":{\"type\":\"GeodeticReferenceFrame\",\"name\":$jname,\"ellipsoid\":$ell_json}$pm_json,\"coordinate_system\":{\"subtype\":\"ellipsoidal\",\"axis\":[{\"name\":\"Geodetic latitude\",\"abbreviation\":\"Lat\",\"direction\":\"north\",\"unit\":\"degree\"},{\"name\":\"Geodetic longitude\",\"abbreviation\":\"Lon\",\"direction\":\"east\",\"unit\":\"degree\"}]}},\"conversion\":{\"name\":$jname,\"method\":{\"name\":$method},\"parameters\":[$params]},\"coordinate_system\":{\"subtype\":\"Cartesian\",\"axis\":[{\"name\":\"Easting\",\"abbreviation\":\"E\",\"direction\":\"east\",\"unit\":$unit_json},{\"name\":\"Northing\",\"abbreviation\":\"N\",\"direction\":\"north\",\"unit\":$unit_json}]}$proj_id}"
+        if c.vertical is .Some(v) {
+            let vert_json = vertical_crs_json(v)
+            "{$schema,\"type\":\"CompoundCRS\",\"name\":$jname,\"components\":[$proj_json,$vert_json]$id_json}"
+        } else {
+            proj_json
+        }
+    }
+    if c.datum_code == 0 && c.params.towgs84 is .Some(tw) {
+        wrap_projjson_bound(schema, core, tw)
+    } else {
+        core
     }
 }

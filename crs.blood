@@ -541,7 +541,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
         }
         "merc" => {
             let lat_ts_deg = param_f64(params, "lat_ts")?
-            let lat_ts = param_angle(params, "lat_ts")?
+            let lat_ts: Option<f64> = if lat_ts_deg is .Some(d) { .Some(terrio_crs.math.deg_to_rad(d)) } else { .None }
             let m = terrio_crs.proj.Merc.new(ell, k0, lat_ts)?
             let pp = ProjParams { lat_ts: lat_ts_deg, ..base_pp }
             mk_projected(spec, ell, move .Merc(m), move pp, lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
@@ -592,7 +592,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
         }
         "stere" => {
             let lat_ts_deg = param_f64(params, "lat_ts")?
-            let lat_ts = param_angle(params, "lat_ts")?
+            let lat_ts: Option<f64> = if lat_ts_deg is .Some(d) { .Some(terrio_crs.math.deg_to_rad(d)) } else { .None }
             let st = terrio_crs.proj.Stere.new(ell, phi0, k0, lat_ts)
             let pp = ProjParams { lat_ts: lat_ts_deg, ..base_pp }
             mk_projected(spec, ell, move .Stere(st), move pp, lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
@@ -630,7 +630,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
         }
         "eqc" => {
             let lat_ts_deg = param_f64(params, "lat_ts")?
-            let phi1 = param_angle(params, "lat_ts")? ?? 0.0
+            let phi1 = terrio_crs.math.deg_to_rad(lat_ts_deg ?? 0.0)
             let eq = terrio_crs.proj.Eqc.new(ell, phi0, phi1)?
             let pp = ProjParams { lat_ts: lat_ts_deg, ..base_pp }
             mk_projected(spec, ell, move .Eqc(eq), move pp, lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
@@ -652,7 +652,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
         }
         "cea" => {
             let lat_ts_deg = param_f64(params, "lat_ts")?
-            let lat_ts = param_angle(params, "lat_ts")?
+            let lat_ts: Option<f64> = if lat_ts_deg is .Some(d) { .Some(terrio_crs.math.deg_to_rad(d)) } else { .None }
             let c = terrio_crs.proj.Cea.new(ell, k0, lat_ts)?
             let pp = ProjParams { lat_ts: lat_ts_deg, ..base_pp }
             mk_projected(spec, ell, move .Cea(c), move pp, lam0, x0, y0, to_meter, pm_rad, datum_code, move ops, axis_spec)?
@@ -877,9 +877,14 @@ priv fn from_epsg_fast(code: u32) -> Option<Crs> fails { terrio_crs.proj.CrsErro
                 keeps_height: true
                 ..base_op
             }
+            let osgb_params = ProjParams {
+                towgs84: .Some([446.448, -125.157, 542.06, 0.15, 0.247, 0.842, -20.489])
+                ..c.params
+            }
             .Some(Crs {
                 name: "OSGB36 / British National Grid"
                 epsg: .Some(27700)
+                params: osgb_params
                 datum_code: 6277
                 geog_code: 4277
                 ops: [osgb_op]

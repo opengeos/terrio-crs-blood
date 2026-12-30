@@ -134,7 +134,12 @@ priv fn parse_node(src: [u8], mut pos: u64, depth: u64) -> WktNode fails { terri
 pub fn parse_tree(text: str) -> WktNode fails { terrio_crs.proj.CrsError } {
     let bytes = std.bytes.of_str(text)
     let pos: u64 = 0
-    parse_node(bytes.view_of(), mut pos, 0)?
+    let node = parse_node(bytes.view_of(), mut pos, 0)?
+    skip_ws(bytes.view_of(), mut pos)
+    if pos < bytes.len() {
+        fail terrio_crs.proj.CrsError { message: "WKT: unexpected trailing input at byte $pos" }
+    }
+    node
 }
 
 priv fn first_text(node: WktNode) -> str {
@@ -186,7 +191,7 @@ priv fn extract_epsg_id(node: WktNode) -> Option<u32> {
                                 }
                             }
                             .Number(num) => {
-                                if num >= 0.0 && num < 10_000_000.0 {
+                                if num >= 0.0 && num < 10_000_000.0 && num == std.f64.trunc(num) {
                                     return .Some(num.to_u32())
                                 }
                             }
@@ -1011,7 +1016,8 @@ priv fn effective_false_offsets(c: terrio_crs.Crs, method: str) -> (f64, f64) {
 
 /// Export a `Crs` as a PROJ4 string (`+proj=...`).
 pub fn to_proj4(c: terrio_crs.Crs) -> str {
-    if !c.proj_spec.is_empty() {
+    let has_unspec_towgs = c.params.towgs84.is_some() && !c.proj_spec.contains("+towgs84=")
+    if !c.proj_spec.is_empty() && !has_unspec_towgs {
         return c.proj_spec.clone()
     }
     let method = terrio_crs.proj.Projection.method_name(c.proj)
@@ -1106,7 +1112,7 @@ priv fn wkt1_geogcs(c: terrio_crs.Crs) -> str {
     let rf = fmt_num(ellipsoid_inv_f(c.ell))
     let pm_deg = fmt_num(terrio_crs.math.rad_to_deg(c.pm_rad))
     let gname = if c.is_geographic { wkt_escape(c.name) } else { "unknown" }
-    let tw_str = if c.params.towgs84 is .Some(tw) {
+    let tw_str = if c.datum_code == 0 && c.params.towgs84 is .Some(tw) {
         let s = ",TOWGS84["
         for i in 0u64..7 {
             if i > 0 { s.push(",") }
@@ -1120,7 +1126,7 @@ priv fn wkt1_geogcs(c: terrio_crs.Crs) -> str {
     let dauth = if c.datum_code != 0 { ",AUTHORITY[\"EPSG\",\"${c.datum_code}\"]" } else { "" }
     let gauth = if c.geog_code != 0 {
         ",AUTHORITY[\"EPSG\",\"${c.geog_code}\"]"
-    } else if c.is_geographic && c.epsg is .Some(code) {
+    } else if c.is_geographic && c.vertical.is_none() && c.epsg is .Some(code) {
         ",AUTHORITY[\"EPSG\",\"$code\"]"
     } else {
         ""
@@ -1239,28 +1245,35 @@ priv fn wkt1_params(c: terrio_crs.Crs, method: str) -> str {
 
 /// Export a `Crs` as an OGC WKT1 string.
 pub fn to_wkt1(c: terrio_crs.Crs) -> str {
+    let cname = wkt_escape(c.name)
+    let auth = if c.epsg is .Some(code) { ",AUTHORITY[\"EPSG\",\"$code\"]" } else { "" }
     let geog = wkt1_geogcs(c)
     if c.is_geographic {
+        if c.vertical is .Some(v) {
+            let vname = wkt_escape(v.name)
+            let vuname = unit_name_for(v.to_meter)
+            let vtm = fmt_num(v.to_meter)
+            let vdir = if v.down { "DOWN" } else { "UP" }
+            let vauth = if v.code != 0 { ",AUTHORITY[\"EPSG\",\"${v.code}\"]" } else { "" }
+            return "COMPD_CS[\"$cname\",$geog,VERT_CS[\"$vname\",VERT_DATUM[\"$vname\",2005],UNIT[\"$vuname\",$vtm],AXIS[\"Gravity-related height\",$vdir]$vauth]$auth]"
+        }
         return geog
     }
     if c.is_geocentric {
         let a = fmt_num(c.ell.a)
         let rf = fmt_num(ellipsoid_inv_f(c.ell))
-        let cname = wkt_escape(c.name)
         let pm_deg = fmt_num(terrio_crs.math.rad_to_deg(c.pm_rad))
         let uname = unit_name_for(c.to_meter)
         let tm = fmt_num(c.to_meter)
-        let auth = if c.epsg is .Some(code) { ",AUTHORITY[\"EPSG\",\"$code\"]" } else { "" }
         return "GEOCCS[\"$cname\",DATUM[\"$cname\",SPHEROID[\"ellipsoid\",$a,$rf]],PRIMEM[\"Greenwich\",$pm_deg],UNIT[\"$uname\",$tm]$auth]"
     }
-    let cname = wkt_escape(c.name)
     let mshort = terrio_crs.proj.Projection.method_name(c.proj)
     let method = wkt1_method_name(mshort, c.params)
     let params = wkt1_params(c, mshort)
     let uname = unit_name_for(c.to_meter)
     let tm = fmt_num(c.to_meter)
-    let auth = if c.epsg is .Some(code) { ",AUTHORITY[\"EPSG\",\"$code\"]" } else { "" }
-    let projcs = "PROJCS[\"$cname\",$geog,PROJECTION[\"$method\"]$params,UNIT[\"$uname\",$tm],AXIS[\"Easting\",EAST],AXIS[\"Northing\",NORTH]$auth]"
+    let inner_auth = if c.vertical.is_some() { "" } else { auth.clone() }
+    let projcs = "PROJCS[\"$cname\",$geog,PROJECTION[\"$method\"]$params,UNIT[\"$uname\",$tm],AXIS[\"Easting\",EAST],AXIS[\"Northing\",NORTH]$inner_auth]"
     if c.vertical is .Some(v) {
         let vname = wkt_escape(v.name)
         let vuname = unit_name_for(v.to_meter)
@@ -1384,6 +1397,24 @@ priv fn wkt2_params(c: terrio_crs.Crs, method: str) -> str {
     out
 }
 
+priv fn wrap_wkt2_bound(source_wkt: str, tw: [f64; 7]) -> str {
+    let target = "GEOGCRS[\"WGS 84\",DATUM[\"World Geodetic System 1984\",ELLIPSOID[\"WGS 84\",6378137,298.257223563,LENGTHUNIT[\"metre\",1]]],CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]],ID[\"EPSG\",4326]]"
+    let dx = fmt_num(tw[0])
+    let dy = fmt_num(tw[1])
+    let dz = fmt_num(tw[2])
+    let is_3p = tw[3] == 0.0 && tw[4] == 0.0 && tw[5] == 0.0 && tw[6] == 0.0
+    let ab = if is_3p {
+        "ABRIDGEDTRANSFORMATION[\"Transformation to WGS84\",METHOD[\"Geocentric translations (geog2D domain)\",ID[\"EPSG\",9603]],PARAMETER[\"X-axis translation\",$dx,LENGTHUNIT[\"metre\",1]],PARAMETER[\"Y-axis translation\",$dy,LENGTHUNIT[\"metre\",1]],PARAMETER[\"Z-axis translation\",$dz,LENGTHUNIT[\"metre\",1]]]"
+    } else {
+        let rx = fmt_num(tw[3])
+        let ry = fmt_num(tw[4])
+        let rz = fmt_num(tw[5])
+        let ds = fmt_num(tw[6])
+        "ABRIDGEDTRANSFORMATION[\"Transformation to WGS84\",METHOD[\"Position Vector transformation (geog2D domain)\",ID[\"EPSG\",9606]],PARAMETER[\"X-axis translation\",$dx,LENGTHUNIT[\"metre\",1]],PARAMETER[\"Y-axis translation\",$dy,LENGTHUNIT[\"metre\",1]],PARAMETER[\"Z-axis translation\",$dz,LENGTHUNIT[\"metre\",1]],PARAMETER[\"X-axis rotation\",$rx,ANGLEUNIT[\"arc-second\",0.00000484813681109536]],PARAMETER[\"Y-axis rotation\",$ry,ANGLEUNIT[\"arc-second\",0.00000484813681109536]],PARAMETER[\"Z-axis rotation\",$rz,ANGLEUNIT[\"arc-second\",0.00000484813681109536]],PARAMETER[\"Scale difference\",$ds,SCALEUNIT[\"parts per million\",0.000001]]]"
+    }
+    "BOUNDCRS[SOURCECRS[$source_wkt],TARGETCRS[$target],$ab]"
+}
+
 /// Export a `Crs` as an ISO 19162:2019 WKT2 string.
 pub fn to_wkt2(c: terrio_crs.Crs) -> str {
     let cname = wkt_escape(c.name)
@@ -1396,8 +1427,9 @@ pub fn to_wkt2(c: terrio_crs.Crs) -> str {
         ",PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]]"
     }
     let id_str = if c.epsg is .Some(code) { ",ID[\"EPSG\",$code]" } else { "" }
+    let inner_id = if c.vertical.is_some() { "" } else { id_str.clone() }
     let base_geog = "BASEGEOGCRS[\"$cname\",DATUM[\"$cname\",ELLIPSOID[\"ellipsoid\",$a,$rf,LENGTHUNIT[\"metre\",1]]]$primem]"
-    if c.is_geographic {
+    let core = if c.is_geographic {
         let ang_u = if std.f64.abs(c.to_deg - 1.0) > 1e-12 {
             let f = fmt_num(c.to_deg * terrio_crs.math.DEG_TO_RAD)
             let un = if std.f64.abs(c.to_deg - 0.9) < 1e-9 { "grad" } else { "unit" }
@@ -1405,27 +1437,47 @@ pub fn to_wkt2(c: terrio_crs.Crs) -> str {
         } else {
             "ANGLEUNIT[\"degree\",0.0174532925199433]"
         }
-        return "GEOGCRS[\"$cname\",DATUM[\"$cname\",ELLIPSOID[\"ellipsoid\",$a,$rf,LENGTHUNIT[\"metre\",1]]]$primem,CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],$ang_u],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],$ang_u]$id_str]"
-    }
-    if c.is_geocentric {
+        let geog_id = if c.vertical.is_some() && c.geog_code != 0 {
+            ",ID[\"EPSG\",${c.geog_code}]"
+        } else {
+            inner_id
+        }
+        let geogcrs = "GEOGCRS[\"$cname\",DATUM[\"$cname\",ELLIPSOID[\"ellipsoid\",$a,$rf,LENGTHUNIT[\"metre\",1]]]$primem,CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],$ang_u],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],$ang_u]$geog_id]"
+        if c.vertical is .Some(v) {
+            let vname = wkt_escape(v.name)
+            let vuname = unit_name_for(v.to_meter)
+            let vtm = fmt_num(v.to_meter)
+            let vdir = if v.down { "down" } else { "up" }
+            let vid = if v.code != 0 { ",ID[\"EPSG\",${v.code}]" } else { "" }
+            "COMPOUNDCRS[\"$cname\",$geogcrs,VERTCRS[\"$vname\",VDATUM[\"$vname\"],CS[vertical,1],AXIS[\"gravity-related height (H)\",$vdir,LENGTHUNIT[\"$vuname\",$vtm]]$vid]$id_str]"
+        } else {
+            geogcrs
+        }
+    } else if c.is_geocentric {
         let uname = unit_name_for(c.to_meter)
         let tm = fmt_num(c.to_meter)
-        return "GEODCRS[\"$cname\",DATUM[\"$cname\",ELLIPSOID[\"ellipsoid\",$a,$rf,LENGTHUNIT[\"metre\",1]]]$primem,CS[Cartesian,3],AXIS[\"(X)\",geocentricX,ORDER[1],LENGTHUNIT[\"$uname\",$tm]],AXIS[\"(Y)\",geocentricY,ORDER[2],LENGTHUNIT[\"$uname\",$tm]],AXIS[\"(Z)\",geocentricZ,ORDER[3],LENGTHUNIT[\"$uname\",$tm]]$id_str]"
-    }
-    let mshort = terrio_crs.proj.Projection.method_name(c.proj)
-    let method = ogc_method_name(mshort, c.params)
-    let params = wkt2_params(c, mshort)
-    let uname = unit_name_for(c.to_meter)
-    let tm = fmt_num(c.to_meter)
-    let projcrs = "PROJCRS[\"$cname\",$base_geog,CONVERSION[\"$cname\",METHOD[\"$method\"]$params],CS[Cartesian,2],AXIS[\"easting (E)\",east,ORDER[1],LENGTHUNIT[\"$uname\",$tm]],AXIS[\"northing (N)\",north,ORDER[2],LENGTHUNIT[\"$uname\",$tm]]$id_str]"
-    if c.vertical is .Some(v) {
-        let vname = wkt_escape(v.name)
-        let vuname = unit_name_for(v.to_meter)
-        let vtm = fmt_num(v.to_meter)
-        let vdir = if v.down { "down" } else { "up" }
-        let vid = if v.code != 0 { ",ID[\"EPSG\",${v.code}]" } else { "" }
-        "COMPOUNDCRS[\"$cname\",$projcrs,VERTCRS[\"$vname\",VDATUM[\"$vname\"],CS[vertical,1],AXIS[\"gravity-related height (H)\",$vdir,LENGTHUNIT[\"$vuname\",$vtm]]$vid]$id_str]"
+        "GEODCRS[\"$cname\",DATUM[\"$cname\",ELLIPSOID[\"ellipsoid\",$a,$rf,LENGTHUNIT[\"metre\",1]]]$primem,CS[Cartesian,3],AXIS[\"(X)\",geocentricX,ORDER[1],LENGTHUNIT[\"$uname\",$tm]],AXIS[\"(Y)\",geocentricY,ORDER[2],LENGTHUNIT[\"$uname\",$tm]],AXIS[\"(Z)\",geocentricZ,ORDER[3],LENGTHUNIT[\"$uname\",$tm]]$id_str]"
     } else {
-        projcrs
+        let mshort = terrio_crs.proj.Projection.method_name(c.proj)
+        let method = ogc_method_name(mshort, c.params)
+        let params = wkt2_params(c, mshort)
+        let uname = unit_name_for(c.to_meter)
+        let tm = fmt_num(c.to_meter)
+        let projcrs = "PROJCRS[\"$cname\",$base_geog,CONVERSION[\"$cname\",METHOD[\"$method\"]$params],CS[Cartesian,2],AXIS[\"easting (E)\",east,ORDER[1],LENGTHUNIT[\"$uname\",$tm]],AXIS[\"northing (N)\",north,ORDER[2],LENGTHUNIT[\"$uname\",$tm]]$inner_id]"
+        if c.vertical is .Some(v) {
+            let vname = wkt_escape(v.name)
+            let vuname = unit_name_for(v.to_meter)
+            let vtm = fmt_num(v.to_meter)
+            let vdir = if v.down { "down" } else { "up" }
+            let vid = if v.code != 0 { ",ID[\"EPSG\",${v.code}]" } else { "" }
+            "COMPOUNDCRS[\"$cname\",$projcrs,VERTCRS[\"$vname\",VDATUM[\"$vname\"],CS[vertical,1],AXIS[\"gravity-related height (H)\",$vdir,LENGTHUNIT[\"$vuname\",$vtm]]$vid]$id_str]"
+        } else {
+            projcrs
+        }
+    }
+    if c.datum_code == 0 && c.params.towgs84 is .Some(tw) {
+        wrap_wkt2_bound(core, tw)
+    } else {
+        core
     }
 }
