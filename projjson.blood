@@ -41,7 +41,7 @@ priv fn method_to_proj(name: str) -> Option<str> {
     match norm(name) {
         "transversemercator" => .Some("tmerc")
         "mercatorvarianta" | "mercatorvariantb" | "popularvisualisationpseudomercator" | "mercator" => .Some("merc")
-        "lambertconicconformal2sp" | "lambertconicconformal1sp" | "lambertconformalconic2sp" | "lambertconformalconic1sp" => .Some("lcc")
+        "lambertconicconformal2sp" | "lambertconicconformal1sp" | "lambertconformalconic2sp" | "lambertconformalconic1sp" | "lambertconicconformal2spbelgium" => .Some("lcc")
         "albersequalarea" | "albersconicequalarea" => .Some("aea")
         "polarstereographicvarianta" | "polarstereographicvariantb" | "polarstereographic" | "stereographic" => .Some("stere")
         "obliquestereographic" => .Some("sterea")
@@ -327,6 +327,8 @@ priv fn parse_projjson_explicit(cur: std.json.Cursor, kind: str, depth: u64) -> 
                 read_prime_meridian_into(d, mut spec)?
             } else if (try cur.opt_field("datum_ensemble")) is .Ok(.Some(d)) {
                 read_ellipsoid_into(d, mut spec)
+            } else {
+                fail terrio_crs.proj.CrsError { message: "PROJJSON: $kind missing `datum` or `datum_ensemble`" }
             }
             read_prime_meridian_into(cur, mut spec)?
             if is_cartesian {
@@ -366,8 +368,12 @@ priv fn parse_projjson_explicit(cur: std.json.Cursor, kind: str, depth: u64) -> 
                     read_prime_meridian_into(d, mut spec)?
                 } else if (try bc.opt_field("datum_ensemble")) is .Ok(.Some(d)) {
                     read_ellipsoid_into(d, mut spec)
+                } else {
+                    fail terrio_crs.proj.CrsError { message: "PROJJSON: ProjectedCRS `base_crs` missing `datum` or `datum_ensemble`" }
                 }
                 read_prime_meridian_into(bc, mut spec)?
+            } else {
+                fail terrio_crs.proj.CrsError { message: "PROJJSON: ProjectedCRS missing `base_crs`" }
             }
             if mnorm == "hotineobliquemercatorvariantb" {
                 spec.push(" +no_uoff")
@@ -520,7 +526,11 @@ priv fn parse_projjson_cursor(cur: std.json.Cursor, depth: u64) -> terrio_crs.Cr
             if !has_explicit_projjson_def(cur, kind) && kind != "CompoundCRS" {
                 return cat_crs
             }
-            let parsed = parse_projjson_explicit(cur, kind, depth)?
+            let parsed = if (try parse_projjson_explicit(cur, kind, depth)) is .Ok(p) {
+                p
+            } else {
+                return cat_crs
+            }
             if terrio_crs.Crs.params_compatible(parsed, cat_crs) {
                 let vert_ok = match (parsed.vertical, cat_crs.vertical) {
                     (.Some(v1), .Some(v2)) =>

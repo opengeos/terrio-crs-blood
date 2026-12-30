@@ -133,24 +133,51 @@ priv fn apply_geokey_towgs84(
     }
 }
 
-priv fn attach_vertical_geokey(move base: terrio_crs.Crs, vcs: Option<u16>) -> terrio_crs.Crs {
+priv fn attach_vertical_geokey(
+    move base: terrio_crs.Crs,
+    vcs: Option<u16>,
+) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError } {
     if vcs is .Some(vc) && vc != 32767 && vc != 0 {
-        if (try terrio_crs.epsg.EpsgCatalog.load()) is .Ok(cat) {
-            if terrio_crs.epsg.EpsgCatalog.lookup_vertical(cat, vc.to_u32()) is .Some(v) {
-                return terrio_crs.Crs {
-                    vertical: .Some(terrio_crs.VerticalSpec {
-                        code: v.code
-                        name: v.name
-                        datum: v.datum
-                        to_meter: v.to_meter
-                        down: v.down
-                    })
-                    ..base
-                }
-            }
+        let cat = terrio_crs.epsg.EpsgCatalog.load()?
+        let .Some(v) = terrio_crs.epsg.EpsgCatalog.lookup_vertical(cat, vc.to_u32()) else {
+            fail terrio_crs.proj.CrsError { message: "GeoKeys: unknown VerticalCSTypeGeoKey $vc" }
+        }
+        return terrio_crs.Crs {
+            vertical: .Some(terrio_crs.VerticalSpec {
+                code: v.code
+                name: v.name
+                datum: v.datum
+                to_meter: v.to_meter
+                down: v.down
+            })
+            ..base
         }
     }
     base
+}
+
+priv fn push_geokey_ellipsoid(nums: Map<u16, f64>, mut spec: str) -> bool fails { terrio_crs.proj.CrsError } {
+    let .Some(a) = nums.get_view(2057) else { return false }
+    if !std.f64.is_finite(a) || a <= 0.0 {
+        fail terrio_crs.proj.CrsError { message: "GeoKeys: GeogSemiMajorAxisGeoKey (2057) must be finite and positive" }
+    }
+    push_f64_param(mut spec, "a", a)
+    if nums.get_view(2059) is .Some(rf) {
+        if !std.f64.is_finite(rf) || rf < 0.0 {
+            fail terrio_crs.proj.CrsError { message: "GeoKeys: GeogInvFlatteningGeoKey (2059) must be finite and non-negative" }
+        }
+        if rf == 0.0 {
+            push_f64_param(mut spec, "b", a)
+        } else {
+            push_f64_param(mut spec, "rf", rf)
+        }
+    } else if nums.get_view(2058) is .Some(b) {
+        if !std.f64.is_finite(b) || b <= 0.0 {
+            fail terrio_crs.proj.CrsError { message: "GeoKeys: GeogSemiMinorAxisGeoKey (2058) must be finite and positive" }
+        }
+        push_f64_param(mut spec, "b", b)
+    }
+    true
 }
 
 priv fn resolve_geokey_linear_unit(
@@ -260,26 +287,19 @@ pub fn from_geokeys(directory: [u16], doubles: [f64], ascii: str) -> terrio_crs.
     // Standard EPSG projected code (not 32767 = user-defined), with optional vertical & TOWGS84 override
     if pcs is .Some(pc) && pc != 32767 && pc != 0 {
         let base = terrio_crs.Crs.from_epsg(pc.to_u32())?
-        let with_v = attach_vertical_geokey(move base, vcs_opt)
+        let with_v = attach_vertical_geokey(move base, vcs_opt)?
         return apply_geokey_towgs84(move with_v, towgs)?
     }
     if model_type is .Some(2) && gcs is .Some(gc) && gc != 32767 && gc != 0 {
         let base = terrio_crs.Crs.from_epsg(gc.to_u32())?
-        let with_v = attach_vertical_geokey(move base, vcs_opt)
+        let with_v = attach_vertical_geokey(move base, vcs_opt)?
         return apply_geokey_towgs84(move with_v, towgs)?
     }
     if model_type is .Some(3) {
         let spec = "+proj=geocent"
-        if nums.get_view(2057) is .Some(a) {
-            push_f64_param(mut spec, "a", a)
-        }
-        if nums.get_view(2059) is .Some(rf) {
-            push_f64_param(mut spec, "rf", rf)
-        } else if nums.get_view(2058) is .Some(b) {
-            push_f64_param(mut spec, "b", b)
-        }
+        let _ = push_geokey_ellipsoid(nums, mut spec)?
         let base = terrio_crs.Crs.from_proj(spec)?
-        let with_v = attach_vertical_geokey(move base, vcs_opt)
+        let with_v = attach_vertical_geokey(move base, vcs_opt)?
         return apply_geokey_towgs84(move with_v, towgs)?
     }
 
@@ -297,7 +317,7 @@ pub fn from_geokeys(directory: [u16], doubles: [f64], ascii: str) -> terrio_crs.
             if model_type.is_none() && pcs.is_none() {
                 if gcs is .Some(gc) && gc != 32767 && gc != 0 {
                     let base = terrio_crs.Crs.from_epsg(gc.to_u32())?
-                    let with_v = attach_vertical_geokey(move base, vcs_opt)
+                    let with_v = attach_vertical_geokey(move base, vcs_opt)?
                     return apply_geokey_towgs84(move with_v, towgs)?
                 }
             }
@@ -309,21 +329,16 @@ pub fn from_geokeys(directory: [u16], doubles: [f64], ascii: str) -> terrio_crs.
         "+proj=$m"
     }
 
-    if nums.get_view(2057) is .Some(a) {
-        push_f64_param(mut spec, "a", a)
-        if nums.get_view(2059) is .Some(rf) {
-            push_f64_param(mut spec, "rf", rf)
-        } else if nums.get_view(2058) is .Some(b) {
-            push_f64_param(mut spec, "b", b)
-        }
-    } else if gcs is .Some(gc) && gc != 32767 && gc != 0 {
-        if (try terrio_crs.Crs.from_epsg(gc.to_u32())) is .Ok(geog_crs) {
-            push_f64_param(mut spec, "a", geog_crs.ell.a)
-            if geog_crs.ell.es != 0.0 {
-                let rf = 1.0 / (1.0 - std.f64.sqrt(geog_crs.ell.one_es))
-                push_f64_param(mut spec, "rf", rf)
-            } else {
-                push_f64_param(mut spec, "b", geog_crs.ell.a)
+    if !push_geokey_ellipsoid(nums, mut spec)? {
+        if gcs is .Some(gc) && gc != 32767 && gc != 0 {
+            if (try terrio_crs.Crs.from_epsg(gc.to_u32())) is .Ok(geog_crs) {
+                push_f64_param(mut spec, "a", geog_crs.ell.a)
+                if geog_crs.ell.es != 0.0 {
+                    let rf = 1.0 / (1.0 - std.f64.sqrt(geog_crs.ell.one_es))
+                    push_f64_param(mut spec, "rf", rf)
+                } else {
+                    push_f64_param(mut spec, "b", geog_crs.ell.a)
+                }
             }
         }
     }
@@ -368,7 +383,7 @@ pub fn from_geokeys(directory: [u16], doubles: [f64], ascii: str) -> terrio_crs.
         }
     }
     let base = terrio_crs.Crs.from_proj(spec)?
-    let with_v = attach_vertical_geokey(move base, vcs_opt)
+    let with_v = attach_vertical_geokey(move base, vcs_opt)?
     if !citation.is_empty() {
         terrio_crs.Crs { name: citation, ..with_v }
     } else {

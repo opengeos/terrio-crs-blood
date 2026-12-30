@@ -1268,6 +1268,55 @@ test "datum-shift export (PROJ4/WKT2/PROJJSON), compound export, and strict GeoK
     // WKT trailing garbage after root node is rejected
     let wkt_trailing = "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]] EXTRA"
     assert (try Crs.parse(wkt_trailing)).is_err()
+
+    // WKT and PROJJSON EPSG-coded inputs with an unmapped method fall back to catalog CRS
+    let pj_unmapped = """
+    {"type":"ProjectedCRS","name":"LO31","base_crs":{"type":"GeographicCRS","name":"Hartebeesthoek94","datum":{"name":"Hartebeesthoek94","ellipsoid":{"semi_major_axis":6378137,"inverse_flattening":298.257223563}}},"conversion":{"name":"TM South","method":{"name":"Transverse Mercator (South Orientated)"},"parameters":[]},"id":{"authority":"EPSG","code":2054}}
+    """
+    let c_2054_pj = Crs.parse(pj_unmapped)?
+    assert c_2054_pj.epsg == .Some(2054)
+
+    let wkt_unmapped = """
+    PROJCRS["LO31",BASEGEOGCRS["Hartebeesthoek94",DATUM["Hartebeesthoek94",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]]],CONVERSION["TM South",METHOD["Transverse Mercator (South Orientated)"]],CS[Cartesian,2],AXIS["westing",west,ORDER[1],LENGTHUNIT["metre",1]],AXIS["southing",south,ORDER[2],LENGTHUNIT["metre",1]],ID["EPSG",2054]]
+    """
+    let c_2054_wkt = Crs.parse(wkt_unmapped)?
+    assert c_2054_wkt.epsg == .Some(2054)
+
+    // Missing base CRS / datum fails explicitly instead of silently defaulting to WGS 84
+    let wkt_no_base = "PROJCS[\"NoBase\",PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"central_meridian\",0],UNIT[\"metre\",1]]"
+    assert (try Crs.parse(wkt_no_base)).is_err()
+    let pj_no_base = "{\"type\":\"ProjectedCRS\",\"name\":\"NoBase\",\"conversion\":{\"name\":\"TM\",\"method\":{\"name\":\"Transverse Mercator\"},\"parameters\":[]}}"
+    assert (try Crs.parse(pj_no_base)).is_err()
+
+    // WKT nesting depth cap (> 64 nested nodes fails cleanly)
+    let deep_wkt = "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]]]"
+    for _ in 0u64..70 {
+        deep_wkt = "BOUNDCRS[SOURCECRS[$deep_wkt]]"
+    }
+    assert (try Crs.parse(deep_wkt)).is_err()
+
+    // GeoKeys invalid ellipsoid (a <= 0, rf < 0, non-finite) and unknown vertical code fail explicitly
+    let bad_ell_dir: Vec<u16> = [
+        1, 1, 0, 5,
+        1024, 0, 1, 2,
+        2048, 0, 1, 32767,
+        2057, 34736, 1, 0,
+        2059, 34736, 1, 1,
+        1026, 34737, 0, 0,
+    ]
+    let bad_ell_dbl_neg: Vec<f64> = [-6378137.0, 298.257]
+    assert (try terrio_crs.geokeys.from_geokeys(bad_ell_dir.view_of(), bad_ell_dbl_neg.view_of(), "")).is_err()
+    let sphere_ell_dbl: Vec<f64> = [6378137.0, 0.0]
+    let c_sph = terrio_crs.geokeys.from_geokeys(bad_ell_dir.view_of(), sphere_ell_dbl.view_of(), "")?
+    assert c_sph.ell.es == 0.0
+
+    let bad_vcs_dir: Vec<u16> = [
+        1, 1, 0, 3,
+        1024, 0, 1, 1,
+        3072, 0, 1, 32610,
+        4096, 0, 1, 31999,
+    ]
+    assert (try terrio_crs.geokeys.from_geokeys(bad_vcs_dir.view_of(), empty_dbl.view_of(), "")).is_err()
 }
 
 test "WKT2 and PROJJSON parameter unit conversion, BoundCRS shifts, depth cap, and authority precedence" {

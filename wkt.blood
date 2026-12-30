@@ -565,7 +565,6 @@ priv fn is_wgs84_target_node(node: WktNode) -> bool {
 
 priv fn parse_wkt_bound_transform(
     tr: WktNode,
-    src_ell: terrio_crs.math.Ell,
 ) -> Option<(terrio_crs.datum.Helmert, Option<[f64; 7]>)> fails { terrio_crs.proj.CrsError } {
     let .Some(meth) = find_child(tr, "METHOD") else {
         fail terrio_crs.proj.CrsError { message: "WKT BOUNDCRS transformation missing METHOD" }
@@ -625,7 +624,6 @@ priv fn parse_wkt_bound_transform(
             }
         }
     }
-    let _ = src_ell
     if dx == 0.0 && dy == 0.0 && dz == 0.0 && rx == 0.0 && ry == 0.0 && rz == 0.0 && ds == 0.0 {
         return .None
     }
@@ -691,7 +689,7 @@ pub fn parse_wkt(text: str) -> terrio_crs.Crs fails { terrio_crs.proj.CrsError }
         let .Some(tr) = tr_opt else {
             fail terrio_crs.proj.CrsError { message: "WKT BOUNDCRS missing ABRIDGEDTRANSFORMATION" }
         }
-        if parse_wkt_bound_transform(tr, base.ell)? is .Some((h, tw)) {
+        if parse_wkt_bound_transform(tr)? is .Some((h, tw)) {
             let op = terrio_crs.datum.DatumOp.from_towgs84(base.ell, h)
             let new_params = terrio_crs.ProjParams { towgs84: tw, ..base.params }
             return terrio_crs.Crs {
@@ -784,6 +782,9 @@ priv fn parse_wkt_explicit(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.p
     let name = first_text(node)
     match node.keyword {
         "GEOGCS" | "GEOGCRS" | "GEODCRS" => {
+            if find_child(node, "DATUM").is_none() && find_child(node, "ENSEMBLE").is_none() {
+                fail terrio_crs.proj.CrsError { message: "WKT: ${node.keyword} missing DATUM or ENSEMBLE" }
+            }
             let spec = "+proj=longlat"
             let ang_deg = collect_geog_proj_bits(node, mut spec)?
             if std.f64.abs(ang_deg - 1.0) > 1e-12 {
@@ -799,6 +800,9 @@ priv fn parse_wkt_explicit(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.p
             }
         }
         "GEOCCS" => {
+            if find_child(node, "DATUM").is_none() && find_child(node, "ENSEMBLE").is_none() {
+                fail terrio_crs.proj.CrsError { message: "WKT: GEOCCS missing DATUM or ENSEMBLE" }
+            }
             let spec = "+proj=geocent"
             let _ = collect_geog_proj_bits(node, mut spec)?
             if find_linear_unit(node)? is .Some(tm) && std.f64.abs(tm - 1.0) > 1e-12 {
@@ -832,6 +836,8 @@ priv fn parse_wkt_explicit(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.p
                 geog_ang_deg = collect_geog_proj_bits(g, mut spec)?
             } else if find_child(node, "BASEGEOGCRS") is .Some(bg) {
                 geog_ang_deg = collect_geog_proj_bits(bg, mut spec)?
+            } else {
+                fail terrio_crs.proj.CrsError { message: "WKT: projected CRS missing GEOGCS/BASEGEOGCRS base" }
             }
             if mnorm == "hotineobliquemercatorazimuthcenter" || mnorm == "hotineobliquemercatorvariantb" {
                 spec.push(" +no_uoff")
@@ -865,7 +871,11 @@ priv fn parse_wkt_node(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.proj.
                 if !has_explicit_wkt_def(node) {
                     return cat_crs
                 }
-                let parsed = parse_wkt_explicit(node)?
+                let parsed = if (try parse_wkt_explicit(node)) is .Ok(p) {
+                    p
+                } else {
+                    return cat_crs
+                }
                 if terrio_crs.Crs.params_compatible(parsed, cat_crs) {
                     return cat_crs
                 }
@@ -1015,6 +1025,9 @@ priv fn effective_false_offsets(c: terrio_crs.Crs, method: str) -> (f64, f64) {
 }
 
 /// Export a `Crs` as a PROJ4 string (`+proj=...`).
+/// Note: PROJ4 strings represent projection parameters and single `+towgs84` shifts,
+/// not multi-operation EPSG datum pipelines or vertical CRS components; use WKT2 or PROJJSON
+/// to preserve full catalog metadata.
 pub fn to_proj4(c: terrio_crs.Crs) -> str {
     let has_unspec_towgs = c.params.towgs84.is_some() && !c.proj_spec.contains("+towgs84=")
     if !c.proj_spec.is_empty() && !has_unspec_towgs {
