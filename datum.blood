@@ -399,15 +399,22 @@ priv fn apply_grid_step(
     dir: Direction,
     grids: Map<str, terrio_crs.grid.ShiftGrid>,
 ) -> Option<Vec3> {
-    let optional_seen = false
+    if kind != "hgridshift" && kind != "vgridshift" {
+        return .None
+    }
+    let seen_any = false
+    let all_optional = true
     for raw in grid_list.split(",") {
         let tok = raw.trim()
         if tok.is_empty() {
             continue
         }
+        seen_any = true
         let is_opt = tok.starts_with("@")
+        if !is_opt {
+            all_optional = false
+        }
         let name = if is_opt {
-            optional_seen = true
             let tail: view str = tok[1..]
             tail.to_owned()
         } else {
@@ -418,15 +425,25 @@ priv fn apply_grid_step(
         }
         if grids.get_view(name) is .Some(gv) {
             if kind == "vgridshift" {
+                if gv.kind != .Vertical {
+                    return .None
+                }
                 if terrio_crs.grid.ShiftGrid.apply_vertical(gv, v.x, v.y, v.z, 1.0, dir) is .Some(nz) {
                     return .Some(Vec3 { x: v.x, y: v.y, z: nz })
                 }
-            } else if terrio_crs.grid.ShiftGrid.apply_horizontal(gv, v.x, v.y, dir) is .Some(p) {
-                return .Some(Vec3 { x: p.x, y: p.y, z: v.z })
+            } else {
+                if gv.kind != .Horizontal {
+                    return .None
+                }
+                if terrio_crs.grid.ShiftGrid.apply_horizontal(gv, v.x, v.y, dir) is .Some(p) {
+                    return .Some(Vec3 { x: p.x, y: p.y, z: v.z })
+                }
             }
+        } else if !is_opt {
+            return .None
         }
     }
-    if optional_seen { .Some(v) } else { .None }
+    if seen_any && all_optional { .Some(v) } else { .None }
 }
 
 /// Apply all steps of a `DatumOp`, resolving any `GridPending` steps from `grids`.

@@ -428,6 +428,10 @@ priv fn mk_projected(
     }
 }
 
+/// Build the inner projection spec for `+proj=ob_tran +o_proj=<inner>`.
+/// `lon_0`, `x_0`, `y_0`, and `axis` are omitted because the outer `Crs` (`mk_projected`)
+/// applies `lam0` before `Rotation.fwd` and `x0`/`y0`/`axis` after the inner projection,
+/// matching PROJ and `terrio` v0.16.1.
 priv fn build_ob_tran_inner_spec(spec: str, o_proj: str) -> str {
     let out = "+proj=$o_proj"
     for raw in spec.trim().split(" ") {
@@ -1714,18 +1718,38 @@ priv fn try_grid_ops(
     }
     let lon_deg = terrio_crs.math.rad_to_deg(terrio_crs.math.adjlon(cur.x))
     let lat_deg = terrio_crs.math.rad_to_deg(cur.y)
+    let best_onshore: Option<terrio_crs.datum.Vec3> = .None
+    let best_onshore_score = std.f64.INFINITY
+    let best_offshore: Option<terrio_crs.datum.Vec3> = .None
+    let best_offshore_score = std.f64.INFINITY
     for i in 0u64..grid_ops.len() {
         let op = grid_ops[i]
         if !allow_ballpark && op.ballpark {
             continue
         }
-        if terrio_crs.datum.DatumOp.contains(op, lon_deg, lat_deg) {
+        if !terrio_crs.datum.DatumOp.contains(op, lon_deg, lat_deg) {
+            continue
+        }
+        let sc = op_score(op)
+        if !op.offshore {
+            if sc >= best_onshore_score {
+                continue
+            }
             if terrio_crs.datum.DatumOp.apply_with_grids(op, cur, epoch, dir, grids) is .Some(next) {
-                return .Some(next)
+                best_onshore_score = sc
+                best_onshore = .Some(next)
+            }
+        } else {
+            if best_onshore.is_some() || sc >= best_offshore_score {
+                continue
+            }
+            if terrio_crs.datum.DatumOp.apply_with_grids(op, cur, epoch, dir, grids) is .Some(next) {
+                best_offshore_score = sc
+                best_offshore = .Some(next)
             }
         }
     }
-    .None
+    if best_onshore.is_some() { best_onshore } else { best_offshore }
 }
 
 /// Transform a 3D/4D coordinate, preferring shift grids from `grids` when available for datum ops.

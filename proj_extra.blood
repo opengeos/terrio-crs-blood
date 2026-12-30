@@ -119,6 +119,7 @@ pub fn Tmerczoned.fwd(tz: Tmerczoned, lam_in: f64, phi: f64) -> Option<Point2> {
 }
 
 pub fn Tmerczoned.inv(tz: Tmerczoned, x: f64, y: f64) -> Option<Point2> {
+    // Truncation toward zero matches PROJ 9.9.0's C integer cast and `terrio-crs`.
     let zone = std.f64.trunc(x / tz.offset + 0.5)
     let center = (zone - 0.5) * tz.width
     let .Some(p) = Tmerc.inv(tz.tmerc, x - zone * tz.offset, y) else { return .None }

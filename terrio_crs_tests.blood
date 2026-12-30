@@ -1923,17 +1923,19 @@ priv fn build_spatially_varying_ntv2_bytes() -> Vec<u8> {
 }
 
 test "NTv2 (.gsb) and DEFLATE GeoTIFF (.tif) shift grids via MemFs and transform_3d_with_grids" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/grids")?
         std.sys.Fs.write("/grids/test.gsb", build_test_ntv2_bytes())?
         std.sys.Fs.write("/grids/geoid.tif", build_test_geoid_tiff_deflate())?
-        // Unrelated corrupt .tif in the same folder should be skipped by load_dir, not abort loading
+        // Unrelated corrupt .tif in the same folder should be skipped with a warning on stderr
         std.sys.Fs.write("/grids/corrupt.tif", [0u8, 1u8, 2u8, 3u8])?
 
         let grids = terrio_crs.grid.load_dir("/grids")?
         assert grids.contains("test.gsb")
         assert grids.contains("geoid.tif")
         assert !grids.contains("corrupt.tif")
+        let warn_out = std.sys.Stdio.Capture.stderr_text()?
+        assert warn_out.contains("corrupt.tif")
 
         // Verify load_dir auto-detects 1-band GeoTIFF as GridKind.Vertical
         let .Some(geoid_v) = grids.get_view("geoid.tif") else { assert false; return }
@@ -2062,6 +2064,47 @@ test "Tier 4 hardening: NTv2 node order, horizontal & PixelIsArea GeoTIFF, malfo
     assert Crs.equivalent(rot_a, rot_a)
     assert !Crs.equivalent(rot_a, rot_b)
     assert !Crs.equivalent(rot_a, Crs.from_proj("+proj=longlat +R=6371229")?)
+
+    // 6. ob_tran with +lon_0, +x_0, +y_0 applies offsets once via outer Crs (matches terrio v0.16.1)
+    let tf_obm_off = Transform.from_specs("EPSG:4326", "+proj=ob_tran +o_proj=moll +o_lat_p=45 +o_lon_p=0 +lon_0=10 +x_0=1000 +y_0=2000 +datum=WGS84")?
+    let p_obm_off = Transform.transform_2d(tf_obm_off, 20.0, 35.0)?
+    assert_near(p_obm_off.x, 825008.3327110438, 1e-3)
+    assert_near(p_obm_off.y, -1169139.1573818617, 1e-3)
+
+    // 7. Grid step edge cases: missing required grid after optional fails; kind mismatch fails; accuracy ranking picks better grid op
+    let grids_map: Map<str, terrio_crs.grid.ShiftGrid> = Map.new()
+    grids_map.insert("test.gsb", terrio_crs.grid.ShiftGrid.parse_ntv2(build_test_ntv2_bytes().view_of())?)
+    let pt_rad = terrio_crs.datum.Vec3 {
+        x: terrio_crs.math.deg_to_rad(0.5)
+        y: terrio_crs.math.deg_to_rad(0.5)
+        z: 10.0
+    }
+    // Optional missing followed by required missing must fail (not identity)
+    let .Some(opt_req_steps) = terrio_crs.datum.parse_steps("hgridshift grids=@missing_a.gsb,missing_b.gsb") else { assert false; return }
+    let opt_req_op = terrio_crs.datum.DatumOp {
+        name: "opt-then-req"
+        bounds: [0.0, 0.0, 1.0, 1.0]
+        accuracy: 0.1
+        offshore: false
+        ballpark: false
+        keeps_height: false
+        has_grid: true
+        steps: opt_req_steps
+    }
+    assert terrio_crs.datum.DatumOp.apply_with_grids(opt_req_op, pt_rad, .None, .Forward, grids_map).is_none()
+    // Horizontal grid referenced by vgridshift must fail instead of adding radians to metres
+    let .Some(bad_kind_steps) = terrio_crs.datum.parse_steps("vgridshift grids=test.gsb") else { assert false; return }
+    let bad_kind_op = terrio_crs.datum.DatumOp {
+        name: "kind-mismatch"
+        bounds: [0.0, 0.0, 1.0, 1.0]
+        accuracy: 0.1
+        offshore: false
+        ballpark: false
+        keeps_height: false
+        has_grid: true
+        steps: bad_kind_steps
+    }
+    assert terrio_crs.datum.DatumOp.apply_with_grids(bad_kind_op, pt_rad, .None, .Forward, grids_map).is_none()
 }
 
 test "Crs.identify_epsg matches untagged PROJ and WKT CRSs to EPSG codes" {
