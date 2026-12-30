@@ -2135,6 +2135,308 @@ test "Tier 4 hardening: NTv2 node order, horizontal & PixelIsArea GeoTIFF, malfo
     assert_near(p_gst_far.y, -4926264.525504327, 1e-2)
 }
 
+priv fn encode_fp_predictor_row_f32(vals: [f32], stride: u64) -> Vec<u8> {
+    let n = vals.len()
+    let shuffled: Vec<u8> = Vec.filled(n * 4, 0u8)
+    for i in 0u64..n {
+        let bits = std.f32.to_bits(vals[i])
+        shuffled[i] = ((bits >> 24) & 255u32).to_u8()
+        shuffled[n + i] = ((bits >> 16) & 255u32).to_u8()
+        shuffled[2 * n + i] = ((bits >> 8) & 255u32).to_u8()
+        shuffled[3 * n + i] = (bits & 255u32).to_u8()
+    }
+    let out: Vec<u8> = Vec.with_capacity(n * 4)
+    for i in 0u64..(n * 4) {
+        if i >= stride {
+            let diff = (shuffled[i].to_u16() + 256u16 - shuffled[i - stride].to_u16()) & 255u16
+            out.push(diff.to_u8())
+        } else {
+            out.push(shuffled[i])
+        }
+    }
+    out
+}
+
+test "CodeRabbit fixes: rotated-pole exports, IAU +geoc/+axis, vgridshift multiplier, offshore grid priority, GeoTIFF layouts & nodata" {
+    // 1. Rotated-pole WKT1, WKT2, and PROJJSON export + reload round-trips preserve coordinates
+    let rot_crs = Crs.from_proj("+proj=ob_tran +o_proj=longlat +o_lat_p=39.25 +o_lon_p=0 +lon_0=18 +R=6371229")?
+    let wgs = Crs.from_epsg(4326)?
+    let p_orig = Transform.transform_2d(Transform.new(wgs, rot_crs), 10.0, 50.0)?
+    let rt_wkt1 = Crs.parse(Crs.to_wkt1(rot_crs))?
+    let rt_wkt2 = Crs.parse(Crs.to_wkt2(rot_crs))?
+    let rt_json = Crs.parse(Crs.to_projjson(rot_crs))?
+    assert Crs.equivalent(rot_crs, rt_wkt1)
+    assert Crs.equivalent(rot_crs, rt_wkt2)
+    assert Crs.equivalent(rot_crs, rt_json)
+    let p_w1 = Transform.transform_2d(Transform.new(wgs, rt_wkt1), 10.0, 50.0)?
+    let p_w2 = Transform.transform_2d(Transform.new(wgs, rt_wkt2), 10.0, 50.0)?
+    let p_pj = Transform.transform_2d(Transform.new(wgs, rt_json), 10.0, 50.0)?
+    assert_near(p_w1.x, p_orig.x, 1e-8)
+    assert_near(p_w1.y, p_orig.y, 1e-8)
+    assert_near(p_w2.x, p_orig.x, 1e-8)
+    assert_near(p_w2.y, p_orig.y, 1e-8)
+    assert_near(p_pj.x, p_orig.x, 1e-8)
+    assert_near(p_pj.y, p_orig.y, 1e-8)
+
+    // 2. IAU +geoc and +axis=nwu match terrio v0.16.1
+    let tf_mars_geo = Transform.from_specs("IAU:49902", "IAU:49901")?
+    let p_mg = Transform.transform_2d(tf_mars_geo, 10.0, 45.0)?
+    assert_near(p_mg.x, 45.3382319533808, 1e-9)
+    assert_near(p_mg.y, -10.0, 1e-9)
+    let tf_mars_back = Transform.from_specs("IAU:49901", "IAU:49902")?
+    let p_mb = Transform.transform_2d(tf_mars_back, p_mg.x, p_mg.y)?
+    assert_near(p_mb.x, 10.0, 1e-9)
+    assert_near(p_mb.y, 45.0, 1e-9)
+    let tf_nwu = Transform.from_specs("IAU:49901", "IAU:49900")?
+    let p_nwu = Transform.transform_2d(tf_nwu, 10.0, 45.0)?
+    assert_near(p_nwu.x, -45.0, 1e-9)
+    assert_near(p_nwu.y, 10.0, 1e-9)
+
+    // 3. vgridshift multiplier=-1 is preserved by DatumOp.apply_with_grids
+    let geoid_grid = terrio_crs.grid.ShiftGrid.parse_geotiff(build_test_geoid_tiff_deflate().view_of(), .Vertical)?
+    let gmap: Map<str, terrio_crs.grid.ShiftGrid> = Map.new()
+    gmap.insert("geoid.tif", move geoid_grid)
+    let .Some(vm_steps) = terrio_crs.datum.parse_steps("vgridshift grids=geoid.tif multiplier=-1") else { assert false; return }
+    let vm_op = terrio_crs.datum.DatumOp {
+        name: "geoid-neg"
+        bounds: [0.0, 0.0, 1.0, 1.0]
+        accuracy: 0.01
+        offshore: false
+        ballpark: false
+        keeps_height: false
+        has_grid: true
+        steps: vm_steps
+    }
+    let pt_v = terrio_crs.datum.Vec3 { x: terrio_crs.math.deg_to_rad(0.5), y: terrio_crs.math.deg_to_rad(0.5), z: 100.0 }
+    let .Some(v_out) = terrio_crs.datum.DatumOp.apply_with_grids(vm_op, pt_v, .None, .Forward, gmap) else { assert false; return }
+    assert_near(v_out.z, 75.0, 1e-5)
+
+    // 4. Offshore grid op in grid_ops is NOT beaten by a non-grid onshore op in grid_ops
+    let ntv2_g = terrio_crs.grid.ShiftGrid.parse_ntv2(build_test_ntv2_bytes().view_of())?
+    let hmap: Map<str, terrio_crs.grid.ShiftGrid> = Map.new()
+    hmap.insert("test.gsb", move ntv2_g)
+    let non_grid_onshore = terrio_crs.datum.DatumOp {
+        name: "helmert-onshore"
+        bounds: [0.0, 0.0, 1.0, 1.0]
+        accuracy: 2.0
+        offshore: false
+        ballpark: false
+        keeps_height: false
+        has_grid: false
+        steps: []
+    }
+    let .Some(og_steps) = terrio_crs.datum.parse_steps("hgridshift grids=test.gsb") else { assert false; return }
+    let offshore_grid = terrio_crs.datum.DatumOp {
+        name: "grid-offshore"
+        bounds: [0.0, 0.0, 1.0, 1.0]
+        accuracy: 1.0
+        offshore: true
+        ballpark: false
+        keeps_height: false
+        has_grid: true
+        steps: og_steps
+    }
+    let mixed_gops: Vec<terrio_crs.datum.DatumOp> = []
+    mixed_gops.push(move non_grid_onshore)
+    mixed_gops.push(move offshore_grid)
+    let src_mixed = Crs { datum_code: 99998, grid_ops: mixed_gops, ..wgs.clone() }
+    let p_off = Transform.transform_3d_with_grids(Transform.new(src_mixed, wgs), 0.5, 0.5, 0.0, .None, hmap)?
+    assert_near(p_off.x, 0.502, 1e-6)
+    assert_near(p_off.y, 0.501, 1e-6)
+
+    // 5. GeoTIFF GDAL_NODATA=-9999 excludes nodata cells from interpolation
+    let nd_raw = std.bytes.Bytes.new()
+    for _ in 0..4 {
+        nd_raw.push_u32_le(std.f32.to_bits(-9999.0f32))
+    }
+    let nd_vec = std.bytes.Bytes.into_vec(move nd_raw)
+    let b_nd = std.bytes.Bytes.new()
+    b_nd.push_byte('I')
+    b_nd.push_byte('I')
+    b_nd.push_u16_le(42)
+    b_nd.push_u32_le(8)
+    // 11 entries -> 2 + 11*12 + 4 = 138 -> data at 146
+    let nd_pscale: u32 = 146
+    let nd_tie: u32 = 146 + 24
+    let nd_str_off: u32 = 146 + 24 + 48
+    let nd_strip: u32 = nd_str_off + 6
+    b_nd.push_u16_le(11)
+    push_tiff_entry(mut b_nd, 256, 4, 1, 2)
+    push_tiff_entry(mut b_nd, 257, 4, 1, 2)
+    push_tiff_entry(mut b_nd, 258, 3, 1, 32)
+    push_tiff_entry(mut b_nd, 259, 3, 1, 1)
+    push_tiff_entry(mut b_nd, 273, 4, 1, nd_strip)
+    push_tiff_entry(mut b_nd, 277, 3, 1, 1)
+    push_tiff_entry(mut b_nd, 279, 4, 1, 16)
+    push_tiff_entry(mut b_nd, 339, 3, 1, 3)
+    push_tiff_entry(mut b_nd, 33550, 12, 3, nd_pscale)
+    push_tiff_entry(mut b_nd, 33922, 12, 6, nd_tie)
+    push_tiff_entry(mut b_nd, 42113, 2, 6, nd_str_off)
+    b_nd.push_u32_le(0)
+    b_nd.push_u64_le(std.f64.to_bits(1.0))
+    b_nd.push_u64_le(std.f64.to_bits(1.0))
+    b_nd.push_u64_le(std.f64.to_bits(0.0))
+    b_nd.push_u64_le(std.f64.to_bits(0.0))
+    b_nd.push_u64_le(std.f64.to_bits(0.0))
+    b_nd.push_u64_le(std.f64.to_bits(0.0))
+    b_nd.push_u64_le(std.f64.to_bits(0.0))
+    b_nd.push_u64_le(std.f64.to_bits(1.0))
+    b_nd.push_u64_le(std.f64.to_bits(0.0))
+    b_nd.push_str("-9999")
+    b_nd.push_byte(0u8)
+    b_nd.push_bytes(nd_vec.view_of())
+    let nd_grid = terrio_crs.grid.ShiftGrid.parse_geotiff(std.bytes.Bytes.into_vec(move b_nd).view_of(), .Vertical)?
+    assert terrio_crs.grid.ShiftGrid.apply_vertical(nd_grid, terrio_crs.math.deg_to_rad(0.5), terrio_crs.math.deg_to_rad(0.5), 100.0, 1.0, .Forward).is_none()
+
+    // 6. Duplicate ModelPixelScaleTag rejected (CWE-407 DoS guard)
+    let b_dup = std.bytes.Bytes.new()
+    b_dup.push_byte('I')
+    b_dup.push_byte('I')
+    b_dup.push_u16_le(42)
+    b_dup.push_u32_le(8)
+    b_dup.push_u16_le(2)
+    push_tiff_entry(mut b_dup, 33550, 12, 3, 40)
+    push_tiff_entry(mut b_dup, 33550, 12, 3, 40)
+    b_dup.push_u32_le(0)
+    for _ in 0..3 { b_dup.push_u64_le(std.f64.to_bits(1.0)) }
+    assert (try terrio_crs.grid.ShiftGrid.parse_geotiff(std.bytes.Bytes.into_vec(move b_dup).view_of(), .Vertical)).is_err()
+
+    // 7. 3-band out-of-line BitsPerSample/SampleFormat + Predictor=3 + PlanarConfiguration=2 + Tiled + Multi-IFD GeoTIFF
+    // Parent IFD: 2x2x3 planar=2, tiled 2x2, predictor=3, DEFLATE, covering lon [0, 2], lat [0, 2]
+    // Band 0 (dlat): [10, 10, 10, 10]", Band 1 (dlon): [20, 20, 20, 20]", Band 2 (extra): [0, 0, 0, 0]
+    let p3_r0 = encode_fp_predictor_row_f32([10.0f32, 10.0f32], 1)
+    let p3_r1 = encode_fp_predictor_row_f32([10.0f32, 10.0f32], 1)
+    let tile_b0_raw = std.bytes.Bytes.new()
+    tile_b0_raw.push_bytes(p3_r0.view_of())
+    tile_b0_raw.push_bytes(p3_r1.view_of())
+    let tile_b0 = std.compress.deflate.deflate_zlib(std.bytes.Bytes.into_vec(move tile_b0_raw).view_of())
+
+    let p3_b1_r0 = encode_fp_predictor_row_f32([20.0f32, 20.0f32], 1)
+    let p3_b1_r1 = encode_fp_predictor_row_f32([20.0f32, 20.0f32], 1)
+    let tile_b1_raw = std.bytes.Bytes.new()
+    tile_b1_raw.push_bytes(p3_b1_r0.view_of())
+    tile_b1_raw.push_bytes(p3_b1_r1.view_of())
+    let tile_b1 = std.compress.deflate.deflate_zlib(std.bytes.Bytes.into_vec(move tile_b1_raw).view_of())
+
+    let p3_b2_r0 = encode_fp_predictor_row_f32([0.0f32, 0.0f32], 1)
+    let tile_b2_raw = std.bytes.Bytes.new()
+    tile_b2_raw.push_bytes(p3_b2_r0.view_of())
+    tile_b2_raw.push_bytes(p3_b2_r0.view_of())
+    let tile_b2 = std.compress.deflate.deflate_zlib(std.bytes.Bytes.into_vec(move tile_b2_raw).view_of())
+
+    // Child IFD (finer subgrid covering lon [0, 1], lat [0, 1], 2x2x2 chunky uncompressed):
+    // dlat=50", dlon=60"
+    let c_raw = std.bytes.Bytes.new()
+    for _ in 0..4 {
+        c_raw.push_u32_le(std.f32.to_bits(50.0f32))
+        c_raw.push_u32_le(std.f32.to_bits(60.0f32))
+    }
+    let c_vec = std.bytes.Bytes.into_vec(move c_raw)
+
+    let bt = std.bytes.Bytes.new()
+    bt.push_byte('I')
+    bt.push_byte('I')
+    bt.push_u16_le(42)
+    bt.push_u32_le(8)
+    // IFD 0 at offset 8: 14 entries -> 2 + 14*12 + 4 = 174 -> data starts at 182
+    let bps_off: u32 = 182
+    let sf_off: u32 = bps_off + 6
+    let toff_off: u32 = sf_off + 6
+    let tcnt_off: u32 = toff_off + 12
+    let ps0_off: u32 = tcnt_off + 12
+    let tp0_off: u32 = ps0_off + 24
+    let tb0_off: u32 = tp0_off + 48
+    let tb1_off: u32 = tb0_off + tile_b0.len().to_u32()
+    let tb2_off: u32 = tb1_off + tile_b1.len().to_u32()
+    let ifd1_off: u32 = tb2_off + tile_b2.len().to_u32()
+
+    bt.push_u16_le(14)
+    push_tiff_entry(mut bt, 256, 4, 1, 2)
+    push_tiff_entry(mut bt, 257, 4, 1, 2)
+    push_tiff_entry(mut bt, 258, 3, 3, bps_off)
+    push_tiff_entry(mut bt, 259, 3, 1, 8)
+    push_tiff_entry(mut bt, 277, 3, 1, 3)
+    push_tiff_entry(mut bt, 284, 3, 1, 2)
+    push_tiff_entry(mut bt, 317, 3, 1, 3)
+    push_tiff_entry(mut bt, 322, 4, 1, 2)
+    push_tiff_entry(mut bt, 323, 4, 1, 2)
+    push_tiff_entry(mut bt, 324, 4, 3, toff_off)
+    push_tiff_entry(mut bt, 325, 4, 3, tcnt_off)
+    push_tiff_entry(mut bt, 339, 3, 3, sf_off)
+    push_tiff_entry(mut bt, 33550, 12, 3, ps0_off)
+    push_tiff_entry(mut bt, 33922, 12, 6, tp0_off)
+    bt.push_u32_le(ifd1_off)
+    // Out-of-line BitsPerSample [32,32,32] and SampleFormat [3,3,3]
+    bt.push_u16_le(32)
+    bt.push_u16_le(32)
+    bt.push_u16_le(32)
+    bt.push_u16_le(3)
+    bt.push_u16_le(3)
+    bt.push_u16_le(3)
+    // TileOffsets & TileByteCounts (3 planes)
+    bt.push_u32_le(tb0_off)
+    bt.push_u32_le(tb1_off)
+    bt.push_u32_le(tb2_off)
+    bt.push_u32_le(tile_b0.len().to_u32())
+    bt.push_u32_le(tile_b1.len().to_u32())
+    bt.push_u32_le(tile_b2.len().to_u32())
+    // PixelScale0: dx=2, dy=2 -> lon [0,2], lat [0,2]
+    bt.push_u64_le(std.f64.to_bits(2.0))
+    bt.push_u64_le(std.f64.to_bits(2.0))
+    bt.push_u64_le(std.f64.to_bits(0.0))
+    // Tiepoint0: (0,0,0) -> (0, 2, 0)
+    bt.push_u64_le(std.f64.to_bits(0.0))
+    bt.push_u64_le(std.f64.to_bits(0.0))
+    bt.push_u64_le(std.f64.to_bits(0.0))
+    bt.push_u64_le(std.f64.to_bits(0.0))
+    bt.push_u64_le(std.f64.to_bits(2.0))
+    bt.push_u64_le(std.f64.to_bits(0.0))
+    // Tile payloads
+    bt.push_bytes(tile_b0.view_of())
+    bt.push_bytes(tile_b1.view_of())
+    bt.push_bytes(tile_b2.view_of())
+
+    // IFD 1 at ifd1_off: 10 entries -> 2 + 10*12 + 4 = 126
+    let ps1_off: u32 = ifd1_off + 126
+    let tp1_off: u32 = ps1_off + 24
+    let st1_off: u32 = tp1_off + 48
+    bt.push_u16_le(10)
+    push_tiff_entry(mut bt, 256, 4, 1, 2)
+    push_tiff_entry(mut bt, 257, 4, 1, 2)
+    push_tiff_entry(mut bt, 258, 3, 2, 32u32 | (32u32 << 16))
+    push_tiff_entry(mut bt, 259, 3, 1, 1)
+    push_tiff_entry(mut bt, 273, 4, 1, st1_off)
+    push_tiff_entry(mut bt, 277, 3, 1, 2)
+    push_tiff_entry(mut bt, 279, 4, 1, c_vec.len().to_u32())
+    push_tiff_entry(mut bt, 339, 3, 2, 3u32 | (3u32 << 16))
+    push_tiff_entry(mut bt, 33550, 12, 3, ps1_off)
+    push_tiff_entry(mut bt, 33922, 12, 6, tp1_off)
+    bt.push_u32_le(0)
+    // PixelScale1: dx=1, dy=1 -> lon [0,1], lat [0,1]
+    bt.push_u64_le(std.f64.to_bits(1.0))
+    bt.push_u64_le(std.f64.to_bits(1.0))
+    bt.push_u64_le(std.f64.to_bits(0.0))
+    // Tiepoint1: (0,0,0) -> (0, 1, 0)
+    bt.push_u64_le(std.f64.to_bits(0.0))
+    bt.push_u64_le(std.f64.to_bits(0.0))
+    bt.push_u64_le(std.f64.to_bits(0.0))
+    bt.push_u64_le(std.f64.to_bits(0.0))
+    bt.push_u64_le(std.f64.to_bits(1.0))
+    bt.push_u64_le(std.f64.to_bits(0.0))
+    bt.push_bytes(c_vec.view_of())
+
+    let multi_tif = terrio_crs.grid.ShiftGrid.parse_geotiff(std.bytes.Bytes.into_vec(move bt).view_of(), .Horizontal)?
+    assert multi_tif.subgrids.len() == 2
+    // Point at (1.5, 1.5) is only in parent IFD (tiled + planar=2 + predictor=3): dlon=20", dlat=10"
+    let .Some(p_parent) = terrio_crs.grid.ShiftGrid.eval_horizontal(multi_tif, terrio_crs.math.deg_to_rad(1.5), terrio_crs.math.deg_to_rad(1.5)) else { assert false; return }
+    assert_near(p_parent.x / terrio_crs.math.SEC_TO_RAD, 20.0, 1e-4)
+    assert_near(p_parent.y / terrio_crs.math.SEC_TO_RAD, 10.0, 1e-4)
+    // Point at (0.5, 0.5) hits finer child IFD 1 (last-first): dlon=60", dlat=50"
+    let .Some(p_child) = terrio_crs.grid.ShiftGrid.eval_horizontal(multi_tif, terrio_crs.math.deg_to_rad(0.5), terrio_crs.math.deg_to_rad(0.5)) else { assert false; return }
+    assert_near(p_child.x / terrio_crs.math.SEC_TO_RAD, 60.0, 1e-4)
+    assert_near(p_child.y / terrio_crs.math.SEC_TO_RAD, 50.0, 1e-4)
+}
+
 test "Crs.identify_epsg matches untagged PROJ and WKT CRSs to EPSG codes" {
     let cat = terrio_crs.epsg.EpsgCatalog.load()?
     let utm10_raw = Crs.from_proj("+proj=utm +zone=10 +datum=WGS84 +units=m")?

@@ -233,6 +233,22 @@ priv fn read_tiff_f64_array(bytes: [u8], count: u64, val_off_pos: u64, le: bool)
     out
 }
 
+priv fn read_tiff_ascii(bytes: [u8], count: u64, val_off_pos: u64, le: bool) -> str {
+    if count == 0 || count > bytes.len() {
+        return ""
+    }
+    let start = if count <= 4 { val_off_pos } else { read_u32(bytes, val_off_pos, le).to_u64() }
+    if start > bytes.len() || count > bytes.len() - start {
+        return ""
+    }
+    let end = start + count
+    while end > start && bytes[end - 1] == 0 {
+        end -= 1
+    }
+    let s = (try std.text.from_utf8_slice(bytes[start..end])).ok() ?? ""
+    s.trim()
+}
+
 priv fn geokey_raster_type(geokeys: Vec<u64>) -> Option<u64> {
     if geokeys.len() < 4 {
         return .None
@@ -250,42 +266,169 @@ priv fn geokey_raster_type(geokeys: Vec<u64>) -> Option<u64> {
     .None
 }
 
-priv fn parse_geotiff_inner(bytes: [u8], kind_opt: Option<GridKind>) -> ShiftGrid fails { terrio_crs.proj.CrsError } {
-    if bytes.len() < 8 {
-        fail terrio_crs.proj.CrsError { message: "GeoTIFF grid too small" }
+priv fn uniform_band_val(vals: Vec<u64>, label: str) -> u64 fails { terrio_crs.proj.CrsError } {
+    if vals.len() == 0 {
+        fail terrio_crs.proj.CrsError { message: "GeoTIFF grid missing $label values" }
     }
-    let le = if bytes[0] == 'I' && bytes[1] == 'I' {
-        true
-    } else if bytes[0] == 'M' && bytes[1] == 'M' {
-        false
+    let first = vals[0]
+    for i in 1u64..vals.len() {
+        if vals[i] != first {
+            fail terrio_crs.proj.CrsError { message: "GeoTIFF grid requires uniform per-band $label" }
+        }
+    }
+    first
+}
+
+priv fn decode_tiff_block(bytes: [u8], off: u64, cnt: u64, compression: u64, expected: u64) -> Vec<u8> fails { terrio_crs.proj.CrsError } {
+    if off > bytes.len() || cnt > bytes.len() - off {
+        fail terrio_crs.proj.CrsError { message: "GeoTIFF block out of bounds" }
+    }
+    let slice = bytes[off..(off + cnt)]
+    if compression == 1 {
+        if cnt < expected {
+            fail terrio_crs.proj.CrsError { message: "GeoTIFF uncompressed block shorter than expected" }
+        }
+        let out: Vec<u8> = Vec.with_capacity(expected)
+        for i in 0u64..expected {
+            out.push(slice[i])
+        }
+        return out
+    }
+    let def_opts = std.compress.deflate.Options {
+        max_out: expected
+        ..std.compress.deflate.Options.default()
+    }
+    let inflated = std.compress.deflate.inflate_zlib(slice, def_opts) catch {
+        _ => std.compress.deflate.inflate(slice, def_opts) catch {
+            e => fail terrio_crs.proj.CrsError { message: "GeoTIFF DEFLATE block decode failed: $e" }
+        }
+    }
+    if inflated.len() < expected {
+        fail terrio_crs.proj.CrsError { message: "GeoTIFF DEFLATE block shorter than expected" }
+    }
+    inflated
+}
+
+/// Decode one row of `row_samples = row_width * row_bands` floating-point samples starting at `row_off`.
+/// Supports `predictor == 1` (unpredicted) and `predictor == 3` (TIFF Tech Note 3 floating-point predictor).
+priv fn decode_row_samples(
+    buf: [u8],
+    row_off: u64,
+    row_samples: u64,
+    stride: u64,
+    bps: u64,
+    le: bool,
+    predictor: u64,
+) -> Vec<f64> {
+    let sample_bytes = bps / 8
+    let out: Vec<f64> = Vec.filled(row_samples, 0.0)
+    if predictor == 1 {
+        for s in 0u64..row_samples {
+            let p = row_off + s * sample_bytes
+            out[s] = if bps == 32 { read_f32(buf, p, le) } else { read_f64(buf, p, le) }
+        }
+        return out
+    }
+    // Predictor=3: undo horizontal byte differencing with `stride`, then unshuffle MSB-first byte planes.
+    let row_bytes = row_samples * sample_bytes
+    let tmp: Vec<u8> = Vec.with_capacity(row_bytes)
+    for i in 0u64..row_bytes {
+        let b = buf[row_off + i]
+        if i >= stride {
+            let prev = tmp[i - stride]
+            tmp.push(((b.to_u16() + prev.to_u16()) & 255u16).to_u8())
+        } else {
+            tmp.push(b)
+        }
+    }
+    let tv = tmp.view_of()
+    if bps == 32 {
+        for s in 0u64..row_samples {
+            let b0 = tv[s].to_u32()
+            let b1 = tv[row_samples + s].to_u32()
+            let b2 = tv[2 * row_samples + s].to_u32()
+            let b3 = tv[3 * row_samples + s].to_u32()
+            let bits = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+            out[s] = std.f32.from_bits(bits).to_f64()
+        }
     } else {
-        fail terrio_crs.proj.CrsError { message: "GeoTIFF invalid byte order marker" }
+        for s in 0u64..row_samples {
+            let hi = (tv[s].to_u32() << 24)
+                | (tv[row_samples + s].to_u32() << 16)
+                | (tv[2 * row_samples + s].to_u32() << 8)
+                | tv[3 * row_samples + s].to_u32()
+            let lo = (tv[4 * row_samples + s].to_u32() << 24)
+                | (tv[5 * row_samples + s].to_u32() << 16)
+                | (tv[6 * row_samples + s].to_u32() << 8)
+                | tv[7 * row_samples + s].to_u32()
+            let bits = (hi.to_u64() << 32) | lo.to_u64()
+            out[s] = std.f64.from_bits(bits)
+        }
     }
-    if read_u16(bytes, 2, le) != 42 {
-        fail terrio_crs.proj.CrsError { message: "GeoTIFF unsupported magic (expected classic TIFF 42)" }
+    out
+}
+
+priv fn apply_nodata(val: f64, bps: u64, nodata: Option<f64>) -> f64 {
+    if !std.f64.is_finite(val) {
+        return std.f64.NAN
     }
-    let ifd_off = read_u32(bytes, 4, le).to_u64()
+    if nodata is .Some(nd) {
+        let target = if bps == 32 { nd.to_f32().to_f64() } else { nd }
+        if val == target {
+            return std.f64.NAN
+        }
+    }
+    val
+}
+
+priv struct ParsedIfd {
+    pub subgrid: SubGrid
+    pub kind: GridKind
+    pub next_ifd: u64
+}
+
+priv fn parse_geotiff_ifd(
+    bytes: [u8],
+    ifd_off: u64,
+    le: bool,
+    kind_opt: Option<GridKind>,
+    budget_bytes: u64,
+) -> ParsedIfd fails { terrio_crs.proj.CrsError } {
     if ifd_off > bytes.len() || bytes.len() - ifd_off < 2 {
         fail terrio_crs.proj.CrsError { message: "GeoTIFF truncated IFD" }
     }
     let num_entries = read_u16(bytes, ifd_off, le).to_u64()
     let max_entries = (bytes.len() - ifd_off - 2) / 12
-    if num_entries > max_entries {
-        fail terrio_crs.proj.CrsError { message: "GeoTIFF IFD entry count exceeds file size" }
+    if num_entries > max_entries || num_entries > 256 {
+        fail terrio_crs.proj.CrsError { message: "GeoTIFF IFD entry count exceeds supported limit" }
     }
+    let next_ifd_pos = ifd_off + 2 + num_entries * 12
+    let next_ifd: u64 = if next_ifd_pos <= bytes.len() && bytes.len() - next_ifd_pos >= 4 {
+        read_u32(bytes, next_ifd_pos, le).to_u64()
+    } else {
+        0
+    }
+
     let width: u64 = 0
     let height: u64 = 0
-    let bps: u64 = 32
+    let bps_vals: Vec<u64> = []
     let compression: u64 = 1
     let spp: u64 = 1
+    let rows_per_strip: u64 = 0
     let planar: u64 = 1
     let predictor: u64 = 1
-    let sample_format: u64 = 1
+    let sf_vals: Vec<u64> = []
     let strip_offsets: Vec<u64> = []
     let strip_counts: Vec<u64> = []
+    let tile_w: u64 = 0
+    let tile_h: u64 = 0
+    let tile_offsets: Vec<u64> = []
+    let tile_counts: Vec<u64> = []
     let pixel_scale: Vec<f64> = []
     let tiepoint: Vec<f64> = []
     let geokeys: Vec<u64> = []
+    let nodata: Option<f64> = .None
+    let seen_tags: Set<u16> = Set.new()
 
     for i in 0u64..num_entries {
         let ep = ifd_off + 2 + i * 12
@@ -293,53 +436,101 @@ priv fn parse_geotiff_inner(bytes: [u8], kind_opt: Option<GridKind>) -> ShiftGri
         let ttype = read_u16(bytes, ep + 2, le)
         let count = read_u32(bytes, ep + 4, le).to_u64()
         let vpos = ep + 8
+        if !seen_tags.insert(tag) {
+            fail terrio_crs.proj.CrsError { message: "GeoTIFF duplicate IFD tag $tag" }
+        }
         match tag {
             256 => {
+                if count != 1 { fail terrio_crs.proj.CrsError { message: "GeoTIFF invalid ImageWidth count" } }
                 let vals = read_tiff_u32_array(bytes, ttype, 1, vpos, le)
                 if vals.len() > 0 { width = vals[0] }
             }
             257 => {
+                if count != 1 { fail terrio_crs.proj.CrsError { message: "GeoTIFF invalid ImageLength count" } }
                 let vals = read_tiff_u32_array(bytes, ttype, 1, vpos, le)
                 if vals.len() > 0 { height = vals[0] }
             }
             258 => {
-                let vals = read_tiff_u32_array(bytes, ttype, 1, vpos, le)
-                if vals.len() > 0 { bps = vals[0] }
+                if count == 0 || count > 16 { fail terrio_crs.proj.CrsError { message: "GeoTIFF invalid BitsPerSample count: $count" } }
+                bps_vals = read_tiff_u32_array(bytes, ttype, count, vpos, le)
             }
             259 => {
+                if count != 1 { fail terrio_crs.proj.CrsError { message: "GeoTIFF invalid Compression count" } }
                 let vals = read_tiff_u32_array(bytes, ttype, 1, vpos, le)
                 if vals.len() > 0 { compression = vals[0] }
             }
             273 => {
+                if count > 65_536 { fail terrio_crs.proj.CrsError { message: "GeoTIFF StripOffsets count exceeds limit" } }
                 strip_offsets = read_tiff_u32_array(bytes, ttype, count, vpos, le)
             }
             277 => {
+                if count != 1 { fail terrio_crs.proj.CrsError { message: "GeoTIFF invalid SamplesPerPixel count" } }
                 let vals = read_tiff_u32_array(bytes, ttype, 1, vpos, le)
                 if vals.len() > 0 { spp = vals[0] }
             }
+            278 => {
+                if count != 1 { fail terrio_crs.proj.CrsError { message: "GeoTIFF invalid RowsPerStrip count" } }
+                let vals = read_tiff_u32_array(bytes, ttype, 1, vpos, le)
+                if vals.len() > 0 { rows_per_strip = vals[0] }
+            }
             279 => {
+                if count > 65_536 { fail terrio_crs.proj.CrsError { message: "GeoTIFF StripByteCounts count exceeds limit" } }
                 strip_counts = read_tiff_u32_array(bytes, ttype, count, vpos, le)
             }
             284 => {
+                if count != 1 { fail terrio_crs.proj.CrsError { message: "GeoTIFF invalid PlanarConfiguration count" } }
                 let vals = read_tiff_u32_array(bytes, ttype, 1, vpos, le)
                 if vals.len() > 0 { planar = vals[0] }
             }
             317 => {
+                if count != 1 { fail terrio_crs.proj.CrsError { message: "GeoTIFF invalid Predictor count" } }
                 let vals = read_tiff_u32_array(bytes, ttype, 1, vpos, le)
                 if vals.len() > 0 { predictor = vals[0] }
             }
-            339 => {
+            322 => {
+                if count != 1 { fail terrio_crs.proj.CrsError { message: "GeoTIFF invalid TileWidth count" } }
                 let vals = read_tiff_u32_array(bytes, ttype, 1, vpos, le)
-                if vals.len() > 0 { sample_format = vals[0] }
+                if vals.len() > 0 { tile_w = vals[0] }
+            }
+            323 => {
+                if count != 1 { fail terrio_crs.proj.CrsError { message: "GeoTIFF invalid TileLength count" } }
+                let vals = read_tiff_u32_array(bytes, ttype, 1, vpos, le)
+                if vals.len() > 0 { tile_h = vals[0] }
+            }
+            324 => {
+                if count > 65_536 { fail terrio_crs.proj.CrsError { message: "GeoTIFF TileOffsets count exceeds limit" } }
+                tile_offsets = read_tiff_u32_array(bytes, ttype, count, vpos, le)
+            }
+            325 => {
+                if count > 65_536 { fail terrio_crs.proj.CrsError { message: "GeoTIFF TileByteCounts count exceeds limit" } }
+                tile_counts = read_tiff_u32_array(bytes, ttype, count, vpos, le)
+            }
+            339 => {
+                if count == 0 || count > 16 { fail terrio_crs.proj.CrsError { message: "GeoTIFF invalid SampleFormat count: $count" } }
+                sf_vals = read_tiff_u32_array(bytes, ttype, count, vpos, le)
             }
             33550 => {
+                if count != 3 { fail terrio_crs.proj.CrsError { message: "GeoTIFF ModelPixelScaleTag requires count 3 (got $count)" } }
                 pixel_scale = read_tiff_f64_array(bytes, count, vpos, le)
             }
             33922 => {
+                if count < 6 || count > 24 || count % 6 != 0 {
+                    fail terrio_crs.proj.CrsError { message: "GeoTIFF ModelTiepointTag invalid count: $count" }
+                }
                 tiepoint = read_tiff_f64_array(bytes, count, vpos, le)
             }
             34735 => {
+                if count > 1024 { fail terrio_crs.proj.CrsError { message: "GeoTIFF GeoKeyDirectoryTag count exceeds limit" } }
                 geokeys = read_tiff_u32_array(bytes, ttype, count, vpos, le)
+            }
+            42113 => {
+                if count > 64 { fail terrio_crs.proj.CrsError { message: "GeoTIFF GDAL_NODATA count exceeds limit" } }
+                let nd_str = read_tiff_ascii(bytes, count, vpos, le)
+                if !nd_str.is_empty() {
+                    if (try std.num.parse_f64(nd_str)) is .Ok(ndv) && std.f64.is_finite(ndv) {
+                        nodata = .Some(ndv)
+                    }
+                }
             }
             _ => ()
         }
@@ -351,71 +542,40 @@ priv fn parse_geotiff_inner(bytes: [u8], kind_opt: Option<GridKind>) -> ShiftGri
     if spp == 0 || spp > 16 {
         fail terrio_crs.proj.CrsError { message: "GeoTIFF grid invalid SamplesPerPixel: $spp" }
     }
+    if bps_vals.len() != 1 && bps_vals.len() != spp {
+        fail terrio_crs.proj.CrsError { message: "GeoTIFF BitsPerSample count does not match SamplesPerPixel" }
+    }
+    let bps = uniform_band_val(bps_vals, "BitsPerSample")?
     if bps != 32 && bps != 64 {
         fail terrio_crs.proj.CrsError { message: "GeoTIFF grid requires 32-bit or 64-bit float samples (got $bps)" }
     }
+    if sf_vals.len() == 0 {
+        fail terrio_crs.proj.CrsError { message: "GeoTIFF grid requires IEEE floating-point SampleFormat=3" }
+    }
+    if sf_vals.len() != 1 && sf_vals.len() != spp {
+        fail terrio_crs.proj.CrsError { message: "GeoTIFF SampleFormat count does not match SamplesPerPixel" }
+    }
+    let sample_format = uniform_band_val(sf_vals, "SampleFormat")?
     if sample_format != 3 {
         fail terrio_crs.proj.CrsError { message: "GeoTIFF grid requires IEEE floating-point SampleFormat=3 (got $sample_format)" }
     }
-    if predictor != 1 {
-        fail terrio_crs.proj.CrsError { message: "GeoTIFF grid unsupported Predictor=$predictor (expected 1)" }
+    if predictor != 1 && predictor != 3 {
+        fail terrio_crs.proj.CrsError { message: "GeoTIFF grid unsupported Predictor=$predictor (expected 1 or 3)" }
     }
-    if planar != 1 {
-        fail terrio_crs.proj.CrsError { message: "GeoTIFF grid unsupported PlanarConfiguration=$planar (expected 1)" }
+    if planar != 1 && planar != 2 {
+        fail terrio_crs.proj.CrsError { message: "GeoTIFF grid unsupported PlanarConfiguration=$planar (expected 1 or 2)" }
     }
     if compression != 1 && compression != 8 && compression != 32946 {
         fail terrio_crs.proj.CrsError { message: "GeoTIFF grid unsupported compression $compression (expected 1 or 8)" }
     }
-    if strip_offsets.len() == 0 || strip_offsets.len() != strip_counts.len() {
-        fail terrio_crs.proj.CrsError { message: "GeoTIFF grid missing strip offsets/byte counts" }
-    }
 
     let sample_bytes: u64 = bps / 8
-    // Bound widened f64 storage (`total_samples * 8`) within `MAX_GRID_BYTES`.
-    let max_samples = MAX_GRID_BYTES / 8
+    // Bound widened f64 storage (`total_samples * 8`) within remaining `budget_bytes`.
+    let max_samples = budget_bytes / 8
     if width > max_samples / spp || height > (max_samples / spp) / width {
         fail terrio_crs.proj.CrsError { message: "GeoTIFF grid dimensions exceed maximum supported size" }
     }
     let total_samples = width * height * spp
-    let expected = total_samples * sample_bytes
-
-    // Decode all strips into one contiguous pixel buffer (top-to-bottom row order), capped at `expected`.
-    let raw_pixels: Vec<u8> = []
-    for s in 0u64..strip_offsets.len() {
-        let off = strip_offsets[s]
-        let cnt = strip_counts[s]
-        if off > bytes.len() || cnt > bytes.len() - off {
-            fail terrio_crs.proj.CrsError { message: "GeoTIFF strip out of bounds" }
-        }
-        if raw_pixels.len() >= expected {
-            break
-        }
-        let remaining = expected - raw_pixels.len()
-        let slice = bytes[off..(off + cnt)]
-        if compression == 1 {
-            if cnt > remaining {
-                fail terrio_crs.proj.CrsError { message: "GeoTIFF uncompressed strip exceeds expected grid size" }
-            }
-            for b in slice {
-                raw_pixels.push(b)
-            }
-        } else {
-            let def_opts = std.compress.deflate.Options {
-                max_out: remaining
-                ..std.compress.deflate.Options.default()
-            }
-            let inflated = std.compress.deflate.inflate_zlib(slice, def_opts) catch {
-                _ => std.compress.deflate.inflate(slice, def_opts) catch {
-                    e => fail terrio_crs.proj.CrsError { message: "GeoTIFF DEFLATE strip decode failed: $e" }
-                }
-            }
-            Vec.append_move(mut raw_pixels, move inflated)
-        }
-    }
-
-    if raw_pixels.len() < expected {
-        fail terrio_crs.proj.CrsError { message: "GeoTIFF decoded pixel buffer too short" }
-    }
 
     let dx_deg = pixel_scale[0]
     let dy_deg = pixel_scale[1]
@@ -455,48 +615,179 @@ priv fn parse_geotiff_inner(bytes: [u8], kind_opt: Option<GridKind>) -> ShiftGri
         .Horizontal
     }
 
-    // Flip rows from top-to-bottom (north-to-south) into south-to-north (`row = 0` at `phi_min`).
-    // For PROJ horizontal GeoTIFF grids, band 0 = dlat (arcsec), band 1 = dlon (arcsec); store as `(dlon_rad, dlat_rad)`.
-    let data: Vec<f64> = Vec.filled(total_samples, 0.0)
-    let pix = raw_pixels.view_of()
-    for r_top in 0u64..height {
-        let r_south = height - 1 - r_top
-        for c in 0u64..width {
-            let src_cell = (r_top * width + c) * spp
-            let dst_cell = (r_south * width + c) * spp
-            if kind is .Horizontal && spp >= 2 {
-                let off0 = src_cell * sample_bytes
-                let off1 = (src_cell + 1) * sample_bytes
-                let dlat_s = if bps == 32 { read_f32(pix, off0, le) } else { read_f64(pix, off0, le) }
-                let dlon_s = if bps == 32 { read_f32(pix, off1, le) } else { read_f64(pix, off1, le) }
-                data[dst_cell] = dlon_s * terrio_crs.math.SEC_TO_RAD
-                data[dst_cell + 1] = dlat_s * terrio_crs.math.SEC_TO_RAD
-            } else {
-                for b in 0u64..spp {
-                    let off = (src_cell + b) * sample_bytes
-                    data[dst_cell + b] = if bps == 32 { read_f32(pix, off, le) } else { read_f64(pix, off, le) }
+    // Decode into raw band-interleaved south-to-north buffer first, applying GDAL_NODATA -> NaN.
+    let raw_bands: Vec<f64> = Vec.filled(total_samples, std.f64.NAN)
+    let is_tiled = tile_offsets.len() > 0 || tile_w > 0 || tile_h > 0
+    if is_tiled {
+        if tile_w == 0 || tile_h == 0 || tile_offsets.len() == 0 || tile_offsets.len() != tile_counts.len() {
+            fail terrio_crs.proj.CrsError { message: "GeoTIFF tiled grid missing tile dimensions/offsets/byte counts" }
+        }
+        let tiles_x = (width + tile_w - 1) / tile_w
+        let tiles_y = (height + tile_h - 1) / tile_h
+        let tiles_per_plane = tiles_x * tiles_y
+        let planes: u64 = if planar == 2 { spp } else { 1 }
+        if tiles_per_plane == 0 || tile_offsets.len() < tiles_per_plane * planes {
+            fail terrio_crs.proj.CrsError { message: "GeoTIFF tile offset count too small" }
+        }
+        let row_bands: u64 = if planar == 2 { 1 } else { spp }
+        if tile_w > max_samples / row_bands || tile_h > (max_samples / row_bands) / tile_w {
+            fail terrio_crs.proj.CrsError { message: "GeoTIFF tile dimensions exceed maximum supported size" }
+        }
+        let tile_row_samples = tile_w * row_bands
+        let tile_row_bytes = tile_row_samples * sample_bytes
+        let tile_bytes = tile_row_bytes * tile_h
+        for p in 0u64..planes {
+            for ty in 0u64..tiles_y {
+                for tx in 0u64..tiles_x {
+                    let tidx = p * tiles_per_plane + ty * tiles_x + tx
+                    let tbuf = decode_tiff_block(bytes, tile_offsets[tidx], tile_counts[tidx], compression, tile_bytes)?
+                    let tv = tbuf.view_of()
+                    for oy in 0u64..tile_h {
+                        let r_top = ty * tile_h + oy
+                        if r_top >= height {
+                            break
+                        }
+                        let r_south = height - 1 - r_top
+                        let row_vals = decode_row_samples(tv, oy * tile_row_bytes, tile_row_samples, row_bands, bps, le, predictor)
+                        for ox in 0u64..tile_w {
+                            let c = tx * tile_w + ox
+                            if c >= width {
+                                break
+                            }
+                            let dst_cell = (r_south * width + c) * spp
+                            if planar == 2 {
+                                raw_bands[dst_cell + p] = apply_nodata(row_vals[ox], bps, nodata)
+                            } else {
+                                for b in 0u64..spp {
+                                    raw_bands[dst_cell + b] = apply_nodata(row_vals[ox * spp + b], bps, nodata)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        if strip_offsets.len() == 0 || strip_offsets.len() != strip_counts.len() {
+            fail terrio_crs.proj.CrsError { message: "GeoTIFF grid missing strip offsets/byte counts" }
+        }
+        let rps = if rows_per_strip == 0 || rows_per_strip > height { height } else { rows_per_strip }
+        let strips_per_plane = (height + rps - 1) / rps
+        let planes: u64 = if planar == 2 { spp } else { 1 }
+        if strips_per_plane == 0 || strip_offsets.len() < strips_per_plane * planes {
+            fail terrio_crs.proj.CrsError { message: "GeoTIFF strip offset count too small" }
+        }
+        let row_bands: u64 = if planar == 2 { 1 } else { spp }
+        let row_samples = width * row_bands
+        let row_bytes = row_samples * sample_bytes
+        for p in 0u64..planes {
+            for si in 0u64..strips_per_plane {
+                let r_start = si * rps
+                let rem_rows = height - r_start
+                let s_rows = if rem_rows < rps { rem_rows } else { rps }
+                let s_bytes = s_rows * row_bytes
+                let sidx = p * strips_per_plane + si
+                let sbuf = decode_tiff_block(bytes, strip_offsets[sidx], strip_counts[sidx], compression, s_bytes)?
+                let sv = sbuf.view_of()
+                for oy in 0u64..s_rows {
+                    let r_top = r_start + oy
+                    let r_south = height - 1 - r_top
+                    let row_vals = decode_row_samples(sv, oy * row_bytes, row_samples, row_bands, bps, le, predictor)
+                    for c in 0u64..width {
+                        let dst_cell = (r_south * width + c) * spp
+                        if planar == 2 {
+                            raw_bands[dst_cell + p] = apply_nodata(row_vals[c], bps, nodata)
+                        } else {
+                            for b in 0u64..spp {
+                                raw_bands[dst_cell + b] = apply_nodata(row_vals[c * spp + b], bps, nodata)
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
+    // For PROJ horizontal GeoTIFF grids, band 0 = dlat (arcsec), band 1 = dlon (arcsec); store as `(dlon_rad, dlat_rad)`.
+    if kind is .Horizontal && spp >= 2 {
+        for cell in 0u64..(width * height) {
+            let base = cell * spp
+            let dlat_s = raw_bands[base]
+            let dlon_s = raw_bands[base + 1]
+            raw_bands[base] = dlon_s * terrio_crs.math.SEC_TO_RAD
+            raw_bands[base + 1] = dlat_s * terrio_crs.math.SEC_TO_RAD
+        }
+    }
+
+    ParsedIfd {
+        subgrid: SubGrid {
+            name: "geotiff"
+            lam_min
+            phi_min
+            d_lam
+            d_phi
+            cols: width
+            rows: height
+            bands: spp
+            data: raw_bands
+        }
+        kind
+        next_ifd
+    }
+}
+
+priv fn parse_geotiff_inner(bytes: [u8], kind_opt: Option<GridKind>) -> ShiftGrid fails { terrio_crs.proj.CrsError } {
+    if bytes.len() < 8 {
+        fail terrio_crs.proj.CrsError { message: "GeoTIFF grid too small" }
+    }
+    let le = if bytes[0] == 'I' && bytes[1] == 'I' {
+        true
+    } else if bytes[0] == 'M' && bytes[1] == 'M' {
+        false
+    } else {
+        fail terrio_crs.proj.CrsError { message: "GeoTIFF invalid byte order marker" }
+    }
+    if read_u16(bytes, 2, le) != 42 {
+        fail terrio_crs.proj.CrsError { message: "GeoTIFF unsupported magic (expected classic TIFF 42)" }
+    }
+    let ifd_off = read_u32(bytes, 4, le).to_u64()
+    if ifd_off == 0 {
+        fail terrio_crs.proj.CrsError { message: "GeoTIFF missing first IFD" }
+    }
     let subgrids: Vec<SubGrid> = []
-    subgrids.push(SubGrid {
-        name: "geotiff"
-        lam_min
-        phi_min
-        d_lam
-        d_phi
-        cols: width
-        rows: height
-        bands: spp
-        data
-    })
-    ShiftGrid { kind, subgrids }
+    let visited: Set<u64> = Set.new()
+    let used_bytes: u64 = 0
+    let grid_kind: GridKind = .Horizontal
+    let first = true
+    let count: u64 = 0
+    while ifd_off != 0 {
+        if count >= 512 {
+            fail terrio_crs.proj.CrsError { message: "GeoTIFF exceeds maximum supported IFD count (512)" }
+        }
+        if !visited.insert(ifd_off) {
+            fail terrio_crs.proj.CrsError { message: "GeoTIFF IFD cycle detected" }
+        }
+        let remaining_budget = MAX_GRID_BYTES - used_bytes
+        let parsed = parse_geotiff_ifd(bytes, ifd_off, le, if first { kind_opt } else { .Some(grid_kind) }, remaining_budget)?
+        if first {
+            grid_kind = parsed.kind
+            first = false
+        }
+        let sg_bytes = parsed.subgrid.data.len() * 8
+        if sg_bytes > remaining_budget {
+            fail terrio_crs.proj.CrsError { message: "GeoTIFF multi-IFD memory exceeds limit" }
+        }
+        used_bytes += sg_bytes
+        subgrids.push(move parsed.subgrid)
+        ifd_off = parsed.next_ifd
+        count += 1
+    }
+    ShiftGrid { kind: grid_kind, subgrids }
 }
 
 /// Parse a classic GeoTIFF shift grid (`.tif`), supporting uncompressed (1) and DEFLATE (8)
-/// IEEE float32/float64 strip grids (1 band = vertical geoid in metres, 2 bands = horizontal dlat/dlon in arc-seconds).
+/// IEEE float32/float64 strip or tiled grids, Predictor 1 or 3, PlanarConfiguration 1 or 2,
+/// GDAL_NODATA, and multi-IFD subgrids.
 pub fn ShiftGrid.parse_geotiff(bytes: [u8], kind: GridKind) -> ShiftGrid fails { terrio_crs.proj.CrsError } {
     parse_geotiff_inner(bytes, .Some(kind))?
 }

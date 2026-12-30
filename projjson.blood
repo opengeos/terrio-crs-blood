@@ -393,7 +393,7 @@ priv fn parse_bound_transformation(
 
 priv fn has_explicit_projjson_def(cur: std.json.Cursor, kind: str) -> bool {
     match kind {
-        "ProjectedCRS" => (try cur.opt_field("conversion")) is .Ok(.Some(_))
+        "ProjectedCRS" | "DerivedGeographicCRS" => (try cur.opt_field("conversion")) is .Ok(.Some(_))
         "GeographicCRS" | "GeodeticCRS" =>
             ((try cur.opt_field("datum")) is .Ok(.Some(_)))
                 || ((try cur.opt_field("datum_ensemble")) is .Ok(.Some(_)))
@@ -455,6 +455,53 @@ priv fn parse_projjson_explicit(cur: std.json.Cursor, kind: str, depth: u64) -> 
                 epsg
                 is_three_d: three_d
                 north_east_axes: ne_axes
+                ..base
+            }
+        }
+        "DerivedGeographicCRS" => {
+            let .Ok(.Some(bc)) = try cur.opt_field("base_crs") else {
+                fail terrio_crs.proj.CrsError { message: "PROJJSON: DerivedGeographicCRS missing `base_crs`" }
+            }
+            let .Ok(.Some(conv)) = try cur.opt_field("conversion") else {
+                fail terrio_crs.proj.CrsError { message: "PROJJSON: DerivedGeographicCRS missing `conversion`" }
+            }
+            let base = parse_projjson_cursor(bc, depth + 1)?
+            let o_lat_p = 0.0
+            let o_lon_p = 0.0
+            let lon_0 = 0.0
+            let has_rot = false
+            if (try conv.opt_field("parameters")) is .Ok(.Some(params_arr)) {
+                let it = params_arr
+                while (try it.next_elem()).ok() is .Some(.Some(elem)) {
+                    let pn_raw = ((try elem.opt_str("name")).ok() ?? .None) ?? ""
+                    let pkey = std.text.ascii_lower_str(pn_raw)
+                    let .Ok(.Some(val)) = try elem.opt_f64("value") else {
+                        fail terrio_crs.proj.CrsError { message: "PROJJSON: parameter `$pn_raw` requires a numeric `value`" }
+                    }
+                    if !std.f64.is_finite(val) {
+                        fail terrio_crs.proj.CrsError { message: "PROJJSON: parameter `$pn_raw` value must be finite" }
+                    }
+                    let deg = val * read_param_unit(elem, "angle")?
+                    if pkey == "o_lat_p" {
+                        o_lat_p = terrio_crs.math.deg_to_rad(deg)
+                        has_rot = true
+                    } else if pkey == "o_lon_p" {
+                        o_lon_p = terrio_crs.math.deg_to_rad(deg)
+                        has_rot = true
+                    } else if pkey == "lon_0" {
+                        lon_0 = terrio_crs.math.deg_to_rad(deg)
+                    }
+                }
+            }
+            if !has_rot {
+                fail terrio_crs.proj.CrsError { message: "PROJJSON: DerivedGeographicCRS missing rotated pole parameters" }
+            }
+            let rot = terrio_crs.proj.Rotation.from_pole(o_lon_p, o_lat_p)
+            terrio_crs.Crs {
+                name: if name.is_empty() { base.name } else { name }
+                proj_spec: ""
+                lam0: lon_0
+                rotated_pole: .Some(rot)
                 ..base
             }
         }
@@ -971,7 +1018,16 @@ pub fn to_projjson(c: terrio_crs.Crs) -> str {
         let h_ax = if c.is_three_d { ",{\"name\":\"Ellipsoidal height\",\"abbreviation\":\"h\",\"direction\":\"up\",\"unit\":\"metre\"}" } else { "" }
         let axes = if c.north_east_axes { "$lat_ax,$lon_ax$h_ax" } else { "$lon_ax,$lat_ax$h_ax" }
         let inner_prefix = if c.vertical.is_some() { "" } else { top_prefix.clone() }
-        let geog_json = "{$inner_prefix\"type\":\"GeographicCRS\",\"name\":$jname,\"datum\":$datum_json,\"coordinate_system\":{\"subtype\":\"ellipsoidal\",\"axis\":[$axes]}$geog_id}"
+        let geog_json = if c.rotated_pole is .Some(rot) {
+            let olat = fmt_jnum(terrio_crs.math.rad_to_deg(std.f64.atan2(rot.sphip, rot.cphip)))
+            let olon = fmt_jnum(terrio_crs.math.rad_to_deg(rot.lamp))
+            let lon0 = fmt_jnum(terrio_crs.math.rad_to_deg(c.lam0))
+            let base_json = "{\"type\":\"GeographicCRS\",\"name\":$jname,\"datum\":$datum_json,\"coordinate_system\":{\"subtype\":\"ellipsoidal\",\"axis\":[$axes]}}"
+            let conv_json = "{\"name\":\"Rotated pole\",\"method\":{\"name\":\"PROJ ob_tran o_proj=longlat\"},\"parameters\":[{\"name\":\"o_lat_p\",\"value\":$olat,\"unit\":\"degree\"},{\"name\":\"o_lon_p\",\"value\":$olon,\"unit\":\"degree\"},{\"name\":\"lon_0\",\"value\":$lon0,\"unit\":\"degree\"}]}"
+            "{$inner_prefix\"type\":\"DerivedGeographicCRS\",\"name\":$jname,\"base_crs\":$base_json,\"conversion\":$conv_json,\"coordinate_system\":{\"subtype\":\"ellipsoidal\",\"axis\":[$axes]}$geog_id}"
+        } else {
+            "{$inner_prefix\"type\":\"GeographicCRS\",\"name\":$jname,\"datum\":$datum_json,\"coordinate_system\":{\"subtype\":\"ellipsoidal\",\"axis\":[$axes]}$geog_id}"
+        }
         if c.vertical is .Some(v) {
             let vert_json = vertical_crs_json(v)
             "{$top_prefix\"type\":\"CompoundCRS\",\"name\":$jname,\"components\":[$geog_json,$vert_json]$id_json}"

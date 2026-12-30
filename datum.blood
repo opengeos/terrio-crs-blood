@@ -83,7 +83,7 @@ pub enum Step {
         inv: bool
     }
     ZFlip
-    GridPending { kind: str, grids: str, inv: bool }
+    GridPending { kind: str, grids: str, multiplier: f64, inv: bool }
 }
 
 /// A datum transformation to WGS 84 with area-of-use bounds and metadata.
@@ -395,6 +395,7 @@ pub fn DatumOp.apply(op: DatumOp, pt: Vec3, epoch: Option<f64>, reverse: bool) -
 priv fn apply_grid_step(
     kind: str,
     grid_list: str,
+    multiplier: f64,
     v: Vec3,
     dir: Direction,
     grids: Map<str, terrio_crs.grid.ShiftGrid>,
@@ -430,7 +431,7 @@ priv fn apply_grid_step(
                 if gv.kind != .Vertical {
                     return .None
                 }
-                if terrio_crs.grid.ShiftGrid.apply_vertical(gv, v.x, v.y, v.z, 1.0, dir) is .Some(nz) {
+                if terrio_crs.grid.ShiftGrid.apply_vertical(gv, v.x, v.y, v.z, multiplier, dir) is .Some(nz) {
                     return .Some(Vec3 { x: v.x, y: v.y, z: nz })
                 }
             } else {
@@ -465,9 +466,9 @@ pub fn DatumOp.apply_with_grids(
         let idx = if reverse { n - 1 - step } else { step }
         let st = op.steps[idx]
         let next_opt = match st {
-            .GridPending { kind, grids: gl, inv } => {
+            .GridPending { kind, grids: gl, multiplier, inv } => {
                 let sdir: Direction = if inv != reverse { .Inverse } else { .Forward }
-                apply_grid_step(kind, gl, cur, sdir, grids)
+                apply_grid_step(kind, gl, multiplier, cur, sdir, grids)
             }
             _ => step_apply(st, cur, epoch, reverse)
         }
@@ -679,7 +680,8 @@ priv fn parse_steps_inner(spec: str) -> Option<Vec<Step>> fails { BadStepParam }
             }
             "hgridshift" | "vgridshift" | "gridshift" | "xyzgridshift" | "deformation" => {
                 let grids = step_str(m, "grids") ?? ""
-                out.push(.GridPending { kind: name, grids, inv })
+                let multiplier = step_f64(m, "multiplier")? ?? 1.0
+                out.push(.GridPending { kind: name, grids, multiplier, inv })
             }
             _ => return .None
         }

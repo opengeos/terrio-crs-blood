@@ -932,6 +932,67 @@ priv fn parse_wkt_explicit(node: WktNode) -> terrio_crs.Crs fails { terrio_crs.p
     let name = first_text(node)
     match node.keyword {
         "GEOGCS" | "GEOGCRS" | "GEODCRS" => {
+            // Check WKT1 EXTENSION["PROJ4", "..."] (used for rotated-pole and custom PROJ definitions)
+            for item in node.args {
+                if item is .Node(ch) && ch.keyword == "EXTENSION" {
+                    if ch.args.len() >= 2 {
+                        if ch.args[0] is .Text(k) && ch.args[1] is .Text(p4) {
+                            if std.text.ascii_upper_str(k) == "PROJ4" {
+                                let base = terrio_crs.Crs.from_proj(p4)?
+                                return terrio_crs.Crs {
+                                    name: if name.is_empty() { base.name } else { name }
+                                    ..base
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Check WKT2 derived geographic CRS (GEOGCRS with BASEGEOGCRS + DERIVINGCONVERSION for rotated pole)
+            if find_child(node, "DERIVINGCONVERSION") is .Some(dc) && find_child(node, "BASEGEOGCRS") is .Some(bg) {
+                let spec = "+proj=longlat"
+                let gb = collect_geog_proj_bits(bg, false, mut spec)?
+                if std.f64.abs(gb.ang_deg - 1.0) > 1e-12 {
+                    push_param(mut spec, "to_deg", gb.ang_deg)
+                }
+                let base = terrio_crs.Crs.from_proj(spec)?
+                let o_lat_p = 0.0
+                let o_lon_p = 0.0
+                let lon_0 = 0.0
+                let has_rot = false
+                for item in dc.args {
+                    if item is .Node(pn) && pn.keyword == "PARAMETER" {
+                        let pkey = std.text.ascii_lower_str(first_text(pn))
+                        let .Some(pval) = arg_f64(pn, 1) else {
+                            fail terrio_crs.proj.CrsError { message: "WKT2 DERIVINGCONVERSION parameter missing numeric value" }
+                        }
+                        if !std.f64.is_finite(pval) {
+                            fail terrio_crs.proj.CrsError { message: "WKT2 DERIVINGCONVERSION parameter must be finite" }
+                        }
+                        let ang_deg = pval * (wkt_angle_factor_deg(pn)? ?? 1.0)
+                        if pkey == "o_lat_p" {
+                            o_lat_p = terrio_crs.math.deg_to_rad(ang_deg)
+                            has_rot = true
+                        } else if pkey == "o_lon_p" {
+                            o_lon_p = terrio_crs.math.deg_to_rad(ang_deg)
+                            has_rot = true
+                        } else if pkey == "lon_0" {
+                            lon_0 = terrio_crs.math.deg_to_rad(ang_deg)
+                        }
+                    }
+                }
+                if !has_rot {
+                    fail terrio_crs.proj.CrsError { message: "WKT2 DERIVINGCONVERSION missing rotated pole parameters" }
+                }
+                let rot = terrio_crs.proj.Rotation.from_pole(o_lon_p, o_lat_p)
+                return terrio_crs.Crs {
+                    name: if name.is_empty() { base.name } else { name }
+                    proj_spec: ""
+                    lam0: lon_0
+                    rotated_pole: .Some(rot)
+                    ..base
+                }
+            }
             if node.keyword == "GEODCRS" && is_cartesian_cs(node) {
                 let spec = "+proj=geocent"
                 let gb = collect_geog_proj_bits(node, true, mut spec)?
@@ -1285,7 +1346,19 @@ pub fn to_proj4(c: terrio_crs.Crs) -> str {
     let out = if c.is_geocentric {
         "+proj=geocent"
     } else if c.is_geographic {
-        "+proj=longlat"
+        if c.rotated_pole is .Some(rot) {
+            let s = "+proj=ob_tran +o_proj=longlat"
+            let o_lat_p = terrio_crs.math.rad_to_deg(std.f64.atan2(rot.sphip, rot.cphip))
+            let o_lon_p = terrio_crs.math.rad_to_deg(rot.lamp)
+            push_param(mut s, "o_lat_p", o_lat_p)
+            push_param(mut s, "o_lon_p", o_lon_p)
+            if std.f64.abs(c.lam0) > 1e-12 {
+                push_param(mut s, "lon_0", terrio_crs.math.rad_to_deg(c.lam0))
+            }
+            s
+        } else {
+            "+proj=longlat"
+        }
     } else {
         "+proj=$method"
     }
@@ -1403,7 +1476,13 @@ priv fn wkt1_geogcs(c: terrio_crs.Crs) -> str {
     } else {
         "UNIT[\"degree\",0.0174532925199433]"
     }
-    "GEOGCS[\"$gname\",DATUM[\"$gname\",SPHEROID[\"ellipsoid\",$a,$rf]$tw_str$dauth],PRIMEM[\"Greenwich\",$pm_str],$ang_unit$gauth]"
+    let ext_str = if c.is_geographic && c.rotated_pole.is_some() {
+        let p4 = wkt_escape(to_proj4(c))
+        ",EXTENSION[\"PROJ4\",\"$p4\"]"
+    } else {
+        ""
+    }
+    "GEOGCS[\"$gname\",DATUM[\"$gname\",SPHEROID[\"ellipsoid\",$a,$rf]$tw_str$dauth],PRIMEM[\"Greenwich\",$pm_str],$ang_unit$ext_str$gauth]"
 }
 
 priv fn push_wkt1_param(mut out: str, name: str, val: f64) {
@@ -1731,7 +1810,14 @@ pub fn to_wkt2(c: terrio_crs.Crs) -> str {
             "AXIS[\"geodetic longitude (Lon)\",east,ORDER[1],$ang_u],AXIS[\"geodetic latitude (Lat)\",north,ORDER[2],$ang_u]"
         }
         let h_axis = if c.is_three_d { ",AXIS[\"ellipsoidal height (h)\",up,ORDER[3],LENGTHUNIT[\"metre\",1]]" } else { "" }
-        let geogcrs = "GEOGCRS[\"$cname\",DATUM[\"$cname\",ELLIPSOID[\"ellipsoid\",$a,$rf,LENGTHUNIT[\"metre\",1]]]$primem,CS[ellipsoidal,$cs_dim],$axes$h_axis$geog_id]"
+        let geogcrs = if c.rotated_pole is .Some(rot) {
+            let olat = fmt_num(terrio_crs.math.rad_to_deg(std.f64.atan2(rot.sphip, rot.cphip)))
+            let olon = fmt_num(terrio_crs.math.rad_to_deg(rot.lamp))
+            let lon0 = fmt_num(terrio_crs.math.rad_to_deg(c.lam0))
+            "GEOGCRS[\"$cname\",$base_geog,DERIVINGCONVERSION[\"Rotated pole\",METHOD[\"PROJ ob_tran o_proj=longlat\"],PARAMETER[\"o_lat_p\",$olat,ANGLEUNIT[\"degree\",0.0174532925199433]],PARAMETER[\"o_lon_p\",$olon,ANGLEUNIT[\"degree\",0.0174532925199433]],PARAMETER[\"lon_0\",$lon0,ANGLEUNIT[\"degree\",0.0174532925199433]]],CS[ellipsoidal,$cs_dim],$axes$h_axis$geog_id]"
+        } else {
+            "GEOGCRS[\"$cname\",DATUM[\"$cname\",ELLIPSOID[\"ellipsoid\",$a,$rf,LENGTHUNIT[\"metre\",1]]]$primem,CS[ellipsoidal,$cs_dim],$axes$h_axis$geog_id]"
+        }
         if c.vertical is .Some(v) {
             let vname = wkt_escape(v.name)
             let vuname = unit_name_for(v.to_meter)

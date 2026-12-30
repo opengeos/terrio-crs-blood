@@ -126,6 +126,8 @@ pub struct Crs {
     pub axis_swap_xy: bool
     pub axis_neg_x: bool
     pub axis_neg_y: bool
+    /// True for geographic CRSs whose latitude is geocentric (`+geoc`, e.g. IAU ocentric CRSs).
+    pub is_geocentric_lat: bool
     /// Optional rotated pole for `+proj=ob_tran +o_proj=longlat`.
     pub rotated_pole: Option<terrio_crs.proj.Rotation>
 }
@@ -348,20 +350,7 @@ priv fn resolve_ops(ell: terrio_crs.math.Ell, params: Map<str, str>) -> Vec<terr
     ops
 }
 
-priv fn mk_projected(
-    spec: str,
-    ell: terrio_crs.math.Ell,
-    move proj: terrio_crs.proj.Projection,
-    move p_params: ProjParams,
-    lam0: f64,
-    x0: f64,
-    y0: f64,
-    to_meter: f64,
-    pm_rad: f64,
-    datum_code: u32,
-    move ops: Vec<terrio_crs.datum.DatumOp>,
-    axis_spec: Option<str>,
-) -> Crs fails { terrio_crs.proj.CrsError } {
+priv fn parse_axis_spec(axis_spec: Option<str>) -> (bool, bool, bool) fails { terrio_crs.proj.CrsError } {
     let swap_xy = false
     let neg_x = false
     let neg_y = false
@@ -397,6 +386,24 @@ priv fn mk_projected(
             _ => fail terrio_crs.proj.CrsError { message: "unsupported +axis=$ax" }
         }
     }
+    (swap_xy, neg_x, neg_y)
+}
+
+priv fn mk_projected(
+    spec: str,
+    ell: terrio_crs.math.Ell,
+    move proj: terrio_crs.proj.Projection,
+    move p_params: ProjParams,
+    lam0: f64,
+    x0: f64,
+    y0: f64,
+    to_meter: f64,
+    pm_rad: f64,
+    datum_code: u32,
+    move ops: Vec<terrio_crs.datum.DatumOp>,
+    axis_spec: Option<str>,
+) -> Crs fails { terrio_crs.proj.CrsError } {
+    let (swap_xy, neg_x, neg_y) = parse_axis_spec(axis_spec)?
     Crs {
         name: spec.clone()
         epsg: .None
@@ -424,6 +431,7 @@ priv fn mk_projected(
         axis_swap_xy: swap_xy
         axis_neg_x: neg_x
         axis_neg_y: neg_y
+        is_geocentric_lat: false
         rotated_pole: .None
     }
 }
@@ -518,34 +526,38 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
     }
 
     match proj_name {
-        "longlat" | "latlong" => Crs {
-            name: spec.clone()
-            epsg: .None
-            proj_spec: spec.clone()
-            params: ProjParams { towgs84, ..ProjParams.default() }
-            datum_code
-            geog_code: 0
-            ell
-            proj: .LongLat
-            lam0: 0.0
-            x0: 0.0
-            y0: 0.0
-            to_meter: 1.0
-            to_deg
-            pm_rad
-            ops
-            grid_ops: []
-            area: .None
-            vertical: .None
-            is_geographic: true
-            is_geocentric: false
-            is_three_d: false
-            is_dynamic: false
-            north_east_axes: false
-            axis_swap_xy: false
-            axis_neg_x: false
-            axis_neg_y: false
-            rotated_pole: .None
+        "longlat" | "latlong" => {
+            let (swap_xy, neg_x, neg_y) = parse_axis_spec(axis_spec)?
+            Crs {
+                name: spec.clone()
+                epsg: .None
+                proj_spec: spec.clone()
+                params: ProjParams { towgs84, ..ProjParams.default() }
+                datum_code
+                geog_code: 0
+                ell
+                proj: .LongLat
+                lam0: 0.0
+                x0: 0.0
+                y0: 0.0
+                to_meter: 1.0
+                to_deg
+                pm_rad
+                ops
+                grid_ops: []
+                area: .None
+                vertical: .None
+                is_geographic: true
+                is_geocentric: false
+                is_three_d: false
+                is_dynamic: false
+                north_east_axes: swap_xy && !neg_x
+                axis_swap_xy: swap_xy
+                axis_neg_x: neg_x
+                axis_neg_y: neg_y
+                is_geocentric_lat: params.contains("geoc")
+                rotated_pole: .None
+            }
         }
         "geocent" => Crs {
             name: spec.clone()
@@ -574,6 +586,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
             axis_swap_xy: false
             axis_neg_x: false
             axis_neg_y: false
+            is_geocentric_lat: false
             rotated_pole: .None
         }
         "merc" => {
@@ -852,6 +865,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
                     axis_swap_xy: false
                     axis_neg_x: false
                     axis_neg_y: false
+                    is_geocentric_lat: false
                     rotated_pole: .Some(rot)
                 }
             } else {
@@ -1066,10 +1080,11 @@ pub fn Crs.from_iau(code: u32) -> Crs fails { terrio_crs.proj.CrsError } {
         fail terrio_crs.proj.CrsError { message: "IAU:$code not found in embedded IAU 2015 catalog" }
     }
     let base = Crs.from_proj(rec.proj)?
+    let has_explicit_axis = base.axis_swap_xy || base.axis_neg_x || base.axis_neg_y
     Crs {
         name: rec.name
         epsg: .None
-        north_east_axes: if base.is_geographic { true } else { base.north_east_axes }
+        north_east_axes: if base.is_geographic && !has_explicit_axis { true } else { base.north_east_axes }
         ..base
     }
 }
@@ -1369,10 +1384,16 @@ pub fn Crs.params_compatible(a: Crs, b: Crs) -> bool {
     {
         return false
     }
+    if a.is_geocentric_lat != b.is_geocentric_lat {
+        return false
+    }
     if !rotated_pole_eq(a.rotated_pole, b.rotated_pole) {
         return false
     }
     if a.is_geographic {
+        if a.axis_swap_xy != b.axis_swap_xy || a.axis_neg_x != b.axis_neg_x || a.axis_neg_y != b.axis_neg_y {
+            return false
+        }
         if a.rotated_pole.is_some() && !approx(a.lam0, b.lam0, 1e-9) {
             return false
         }
@@ -1410,10 +1431,16 @@ pub fn Crs.equivalent(a: Crs, b: Crs) -> bool {
     if !vertical_eq(a.vertical, b.vertical) {
         return false
     }
+    if a.is_geocentric_lat != b.is_geocentric_lat {
+        return false
+    }
     if !rotated_pole_eq(a.rotated_pole, b.rotated_pole) {
         return false
     }
     if a.is_geographic {
+        if a.axis_swap_xy != b.axis_swap_xy || a.axis_neg_x != b.axis_neg_x || a.axis_neg_y != b.axis_neg_y {
+            return false
+        }
         if a.rotated_pole.is_some() && !approx(a.lam0, b.lam0, 1e-11) {
             return false
         }
@@ -1493,8 +1520,17 @@ priv fn crs_to_geodetic_rad(c: Crs, x_in: f64, y_in: f64, z_in: f64) -> terrio_c
         return terrio_crs.datum.Vec3 { x: g.x + c.pm_rad, y: g.y, z: g.z }
     }
     if c.is_geographic {
-        let lon_in = terrio_crs.math.deg_to_rad(x_in * c.to_deg)
-        let lat_in = terrio_crs.math.deg_to_rad(y_in * c.to_deg)
+        let ax = if c.axis_neg_x { -x_in } else { x_in }
+        let ay = if c.axis_neg_y { -y_in } else { y_in }
+        let gx = if c.axis_swap_xy { ay } else { ax }
+        let gy = if c.axis_swap_xy { ax } else { ay }
+        let lon_in = terrio_crs.math.deg_to_rad(gx * c.to_deg)
+        let lat_raw = terrio_crs.math.deg_to_rad(gy * c.to_deg)
+        let lat_in = if c.is_geocentric_lat && c.ell.es != 0.0 && std.f64.abs(lat_raw) < terrio_crs.math.HALF_PI - 1e-12 {
+            std.f64.atan(std.f64.tan(lat_raw) / c.ell.one_es)
+        } else {
+            lat_raw
+        }
         if c.rotated_pole is .Some(rot) {
             let lp = terrio_crs.proj.Rotation.inv(rot, lon_in, lat_in)
             let lon = terrio_crs.math.adjlon(lp.x + c.lam0) + c.pm_rad
@@ -1534,20 +1570,23 @@ priv fn geodetic_rad_to_crs(c: Crs, lon_in: f64, lat: f64, z_in: f64) -> terrio_
         }
     }
     if c.is_geographic {
-        if c.rotated_pole is .Some(rot) {
+        let (rx, ry) = if c.rotated_pole is .Some(rot) {
             let lam = terrio_crs.math.adjlon(lon - c.lam0)
             let r = terrio_crs.proj.Rotation.fwd(rot, lam, lat)
-            return terrio_crs.proj.Point3 {
-                x: terrio_crs.math.rad_to_deg(r.x) / c.to_deg
-                y: terrio_crs.math.rad_to_deg(r.y) / c.to_deg
-                z: z_out
+            (terrio_crs.math.rad_to_deg(r.x) / c.to_deg, terrio_crs.math.rad_to_deg(r.y) / c.to_deg)
+        } else {
+            let lat_out = if c.is_geocentric_lat && c.ell.es != 0.0 && std.f64.abs(lat) < terrio_crs.math.HALF_PI - 1e-12 {
+                std.f64.atan(c.ell.one_es * std.f64.tan(lat))
+            } else {
+                lat
             }
+            (terrio_crs.math.rad_to_deg(terrio_crs.math.adjlon(lon)) / c.to_deg, terrio_crs.math.rad_to_deg(lat_out) / c.to_deg)
         }
-        return terrio_crs.proj.Point3 {
-            x: terrio_crs.math.rad_to_deg(terrio_crs.math.adjlon(lon)) / c.to_deg
-            y: terrio_crs.math.rad_to_deg(lat) / c.to_deg
-            z: z_out
-        }
+        let sx = if c.axis_swap_xy { ry } else { rx }
+        let sy = if c.axis_swap_xy { rx } else { ry }
+        let fx = if c.axis_neg_x { -sx } else { sx }
+        let fy = if c.axis_neg_y { -sy } else { sy }
+        return terrio_crs.proj.Point3 { x: fx, y: fy, z: z_out }
     }
     let lam = terrio_crs.math.adjlon(lon - c.lam0)
     let .Some(xy) = terrio_crs.proj.Projection.fwd(c.proj, lam, lat) else {
@@ -1725,7 +1764,7 @@ priv fn try_grid_ops(
     let best_offshore_score = std.f64.INFINITY
     for i in 0u64..grid_ops.len() {
         let op = grid_ops[i]
-        if !allow_ballpark && op.ballpark {
+        if !op.has_grid || (!allow_ballpark && op.ballpark) {
             continue
         }
         if !terrio_crs.datum.DatumOp.contains(op, lon_deg, lat_deg) {

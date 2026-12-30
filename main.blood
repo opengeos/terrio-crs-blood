@@ -30,7 +30,8 @@ priv fn usage_text() -> str {
 
     Notes:
       Compound CRS vertical components convert linear units and up/down orientation;
-      geoid / vertical datum shifts require a loaded shift grid via --grid-dir.
+      geoid / vertical datum shifts are not automatically routed by CLI CRS transforms
+      (use --grid-dir for horizontal datum shift grids).
     """
 }
 
