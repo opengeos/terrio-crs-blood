@@ -59,37 +59,54 @@ pub fn Ell.eq_approx(a: Ell, b: Ell) -> bool {
     std.f64.abs(a.a - b.a) <= 1e-9 && std.f64.abs(a.es - b.es) <= 1e-14
 }
 
-/// Look up one of PROJ's named ellipsoids (`+ellps=`).
+/// Look up any of PROJ's 46 named ellipsoids (`+ellps=`).
 pub fn Ell.named(name: str) -> Option<Ell> {
     match name {
-        "WGS84" | "wgs84" => .Some(Ell.from_a_rf(6378137.0, 298.257223563))
+        "MERIT" => .Some(Ell.from_a_rf(6378137.0, 298.257))
+        "SGS85" => .Some(Ell.from_a_rf(6378136.0, 298.257))
         "GRS80" | "grs80" => .Some(Ell.from_a_rf(6378137.0, 298.257222101))
+        "IAU76" => .Some(Ell.from_a_rf(6378140.0, 298.257))
         "airy" => .Some(Ell.from_a_rf(6377563.396, 299.3249646))
+        "APL4.9" => .Some(Ell.from_a_rf(6378137.0, 298.25))
+        "NWL9D" => .Some(Ell.from_a_rf(6378145.0, 298.25))
         "mod_airy" => .Some(Ell.from_a_b(6377340.189, 6356034.446))
+        "andrae" => .Some(Ell.from_a_rf(6377104.43, 300.0))
+        "danish" => .Some(Ell.from_a_rf(6377019.2563, 300.0))
+        "aust_SA" => .Some(Ell.from_a_rf(6378160.0, 298.25))
+        "GRS67" => .Some(Ell.from_a_rf(6378160.0, 298.2471674270))
+        "GSK2011" => .Some(Ell.from_a_rf(6378136.5, 298.2564151))
         "bessel" => .Some(Ell.from_a_rf(6377397.155, 299.1528128))
         "bess_nam" => .Some(Ell.from_a_rf(6377483.865, 299.1528128))
         "clrk66" => .Some(Ell.from_a_b(6378206.4, 6356583.8))
         "clrk80" => .Some(Ell.from_a_rf(6378249.145, 293.4663))
         "clrk80ign" => .Some(Ell.from_a_rf(6378249.2, 293.4660212936269))
-        "intl" => .Some(Ell.from_a_rf(6378388.0, 297.0))
-        "krass" => .Some(Ell.from_a_rf(6378245.0, 298.3))
-        "aust_SA" => .Some(Ell.from_a_rf(6378160.0, 298.25))
-        "GRS67" => .Some(Ell.from_a_rf(6378160.0, 298.2471674270))
-        "GSK2011" => .Some(Ell.from_a_rf(6378136.5, 298.2564151))
-        "helmert" => .Some(Ell.from_a_rf(6378200.0, 298.3))
-        "hough" => .Some(Ell.from_a_rf(6378270.0, 297.0))
+        "CPM" => .Some(Ell.from_a_rf(6375738.7, 334.29))
+        "delmbr" => .Some(Ell.from_a_rf(6376428.0, 311.5))
+        "engelis" => .Some(Ell.from_a_rf(6378136.05, 298.2566))
         "evrst30" => .Some(Ell.from_a_rf(6377276.345, 300.8017))
         "evrst48" => .Some(Ell.from_a_rf(6377304.063, 300.8017))
         "evrst56" => .Some(Ell.from_a_rf(6377301.243, 300.8017))
         "evrst69" => .Some(Ell.from_a_rf(6377295.664, 300.8017))
         "evrstSS" => .Some(Ell.from_a_rf(6377298.556, 300.8017))
-        "WGS72" => .Some(Ell.from_a_rf(6378135.0, 298.26))
-        "WGS66" => .Some(Ell.from_a_rf(6378145.0, 298.25))
-        "WGS60" => .Some(Ell.from_a_rf(6378165.0, 298.3))
+        "fschr60" => .Some(Ell.from_a_rf(6378166.0, 298.3))
+        "fschr60m" => .Some(Ell.from_a_rf(6378155.0, 298.3))
+        "fschr68" => .Some(Ell.from_a_rf(6378150.0, 298.3))
+        "helmert" => .Some(Ell.from_a_rf(6378200.0, 298.3))
+        "hough" => .Some(Ell.from_a_rf(6378270.0, 297.0))
+        "intl" => .Some(Ell.from_a_rf(6378388.0, 297.0))
+        "krass" => .Some(Ell.from_a_rf(6378245.0, 298.3))
+        "kaula" => .Some(Ell.from_a_rf(6378163.0, 298.24))
+        "lerch" => .Some(Ell.from_a_rf(6378139.0, 298.257))
+        "mprts" => .Some(Ell.from_a_rf(6397300.0, 191.0))
+        "new_intl" => .Some(Ell.from_a_b(6378157.5, 6356772.2))
+        "plessis" => .Some(Ell.from_a_b(6376523.0, 6355863.0))
         "PZ90" => .Some(Ell.from_a_rf(6378136.0, 298.25784))
-        "MERIT" => .Some(Ell.from_a_rf(6378137.0, 298.257))
-        "SGS85" => .Some(Ell.from_a_rf(6378136.0, 298.257))
-        "IAU76" => .Some(Ell.from_a_rf(6378140.0, 298.257))
+        "SEasia" => .Some(Ell.from_a_b(6378155.0, 6356773.3205))
+        "walbeck" => .Some(Ell.from_a_b(6376896.0, 6355834.8467))
+        "WGS60" => .Some(Ell.from_a_rf(6378165.0, 298.3))
+        "WGS66" => .Some(Ell.from_a_rf(6378145.0, 298.25))
+        "WGS72" => .Some(Ell.from_a_rf(6378135.0, 298.26))
+        "WGS84" | "wgs84" => .Some(Ell.from_a_rf(6378137.0, 298.257223563))
         "sphere" => .Some(Ell.from_a_b(6370997.0, 6370997.0))
         _ => .None
     }
@@ -164,6 +181,21 @@ pub fn adjlon(lon: f64) -> f64 {
 /// `asin` clamped to `[-1, 1]`.
 pub fn aasin(v: f64) -> f64 {
     std.f64.asin(std.f64.clamp(v, -1.0, 1.0))
+}
+
+/// PROJ's `aasin`: returns `.None` if `|v| > 1 + 1e-14` or `NaN`.
+pub fn aasin_checked(v: f64) -> Option<f64> {
+    if std.f64.is_nan(v) || std.f64.abs(v) > 1.0 + 1e-14 {
+        .None
+    } else {
+        .Some(aasin(v))
+    }
+}
+
+/// Authalic sphere radius normalized by semi-major axis (`+R_A` series in `e^2`).
+pub fn authalic_radius(ell: Ell) -> f64 {
+    let es = ell.es
+    1.0 - es * (1.0 / 6.0 + es * (17.0 / 360.0 + es * 67.0 / 3024.0))
 }
 
 /// Inverse hyperbolic sine, accurate across the full f64 domain.
@@ -254,4 +286,151 @@ pub fn sinhpsi2tanphi(taup: f64, e: f64) -> f64 {
 /// PROJ's `pj_phi2`: geodetic latitude from conformal function `t`.
 pub fn phi2(ts: f64, e: f64) -> f64 {
     std.f64.atan(sinhpsi2tanphi((1.0 / ts - ts) / 2.0, e))
+}
+
+// -----------------------------------------------------------------------------
+// Meridian distance (Mlfn) and authalic latitude series (Karney / PROJ 9.8)
+// -----------------------------------------------------------------------------
+
+const MLFN_FWD: [f64; 12] = [
+    -3.0 / 2.0, 9.0 / 16.0, -3.0 / 32.0,
+    15.0 / 16.0, -15.0 / 32.0, 135.0 / 2048.0,
+    -35.0 / 48.0, 105.0 / 256.0, 315.0 / 512.0,
+    -189.0 / 512.0, -693.0 / 1280.0, 1001.0 / 2048.0,
+]
+
+const MLFN_INV: [f64; 12] = [
+    3.0 / 2.0, -27.0 / 32.0, 269.0 / 512.0,
+    21.0 / 16.0, -55.0 / 32.0, 6759.0 / 4096.0,
+    151.0 / 96.0, -417.0 / 128.0, 1097.0 / 512.0,
+    -15543.0 / 2560.0, 8011.0 / 2560.0, 293393.0 / 61440.0,
+]
+
+const C_PHI_XI: [f64; 21] = [
+    4.0 / 3.0, 4.0 / 45.0, -16.0 / 35.0, -2582.0 / 14175.0, 60136.0 / 467775.0, 28112932.0 / 212837625.0,
+    46.0 / 45.0, 152.0 / 945.0, -11966.0 / 14175.0, -21016.0 / 51975.0, 251310128.0 / 638512875.0,
+    3044.0 / 2835.0, 3802.0 / 14175.0, -94388.0 / 66825.0, -8797648.0 / 10945935.0,
+    6059.0 / 4725.0, 41072.0 / 93555.0, -1472637812.0 / 638512875.0,
+    768272.0 / 467775.0, 455935736.0 / 638512875.0,
+    4210684958.0 / 1915538625.0,
+]
+
+const C_XI_PHI: [f64; 21] = [
+    -4.0 / 3.0, -4.0 / 45.0, 88.0 / 315.0, 538.0 / 4725.0, 20824.0 / 467775.0, -44732.0 / 2837835.0,
+    34.0 / 45.0, 8.0 / 105.0, -2482.0 / 14175.0, -37192.0 / 467775.0, -12467764.0 / 212837625.0,
+    -1532.0 / 2835.0, -898.0 / 14175.0, 54968.0 / 467775.0, 100320856.0 / 1915538625.0,
+    6007.0 / 14175.0, 24496.0 / 467775.0, -5884124.0 / 70945875.0,
+    -23356.0 / 66825.0, -839792.0 / 19348875.0,
+    570284222.0 / 1915538625.0,
+]
+
+priv fn mlfn_coeffs(n: f64, n2: f64, table: [f64; 12]) -> [f64; 6] {
+    let result: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let offset: u64 = 0
+    let power = n
+    for i in 0u64..6 {
+        let width = (5 - i) / 2 + 1
+        let y: f64 = 0.0
+        for step in 0..width {
+            let idx = offset + width - 1 - step
+            y = y * n2 + table[idx]
+        }
+        result[i] = power * y
+        offset += width
+        power *= n
+    }
+    result
+}
+
+priv fn auxlat_sum(s: f64, c: f64, apa: [f64; 6]) -> f64 {
+    let x = 2.0 * (c - s) * (c + s)
+    let u0: f64 = 0.0
+    let u1: f64 = 0.0
+    for step in 0u64..6 {
+        let k = 5 - step
+        let t = x * u0 - u1 + apa[k]
+        u1 = u0
+        u0 = t
+    }
+    2.0 * s * c * u0
+}
+
+priv fn auxlat_coeffs_21(es: f64, c: [f64; 21]) -> [f64; 6] {
+    let b = std.f64.sqrt(1.0 - es)
+    let n = (1.0 - b) / (1.0 + b)
+    let apa: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let o: u64 = 0
+    let d = n
+    for l in 0u64..6 {
+        let count = 6 - l
+        let y: f64 = 0.0
+        for step in 0..count {
+            let idx = o + count - 1 - step
+            y = y * n + c[idx]
+        }
+        apa[l] = d * y
+        o += count
+        d *= n
+    }
+    apa
+}
+
+/// Meridian distance and its inverse to 6th order in third flattening (PROJ 9.8).
+pub struct Mlfn {
+    pub radius: f64
+    pub forward: [f64; 6]
+    pub inverse: [f64; 6]
+}
+
+pub fn Mlfn.new(es: f64) -> Mlfn {
+    let b = std.f64.sqrt(1.0 - es)
+    let n = (1.0 - b) / (1.0 + b)
+    let n2 = n * n
+    let radius = (((1.0 / 256.0 * n2 + 1.0 / 64.0) * n2 + 1.0 / 4.0) * n2 + 1.0) / (1.0 + n)
+    Mlfn {
+        radius
+        forward: mlfn_coeffs(n, n2, MLFN_FWD)
+        inverse: mlfn_coeffs(n, n2, MLFN_INV)
+    }
+}
+
+pub fn Mlfn.mlfn(m: Mlfn, phi: f64, sphi: f64, cphi: f64) -> f64 {
+    m.radius * (phi + auxlat_sum(sphi, cphi, m.forward))
+}
+
+pub fn Mlfn.inv(m: Mlfn, arg: f64) -> f64 {
+    authlat(arg / m.radius, m.inverse)
+}
+
+/// Authalic-to-geodetic Fourier series coefficients (`C[phi, xi]`).
+pub fn authset(es: f64) -> [f64; 6] {
+    auxlat_coeffs_21(es, C_PHI_XI)
+}
+
+/// Evaluate `beta + sum(apa[k] * sin((2k + 2) * beta))` by Clenshaw summation.
+pub fn authlat(beta: f64, apa: [f64; 6]) -> f64 {
+    let (s, c) = std.f64.sin_cos(beta)
+    beta + auxlat_sum(s, c, apa)
+}
+
+/// Inverse authalic latitude with Newton refinement for high-flattening ellipsoids (`|n| >= 0.01`).
+pub fn authlat_inverse(beta: f64, apa: [f64; 6], e: f64, one_es: f64, qp: f64) -> f64 {
+    let phi = authlat(beta, apa)
+    let b = std.f64.sqrt(one_es)
+    let n = (1.0 - b) / (1.0 + b)
+    if std.f64.abs(n) < 0.01 {
+        return phi
+    }
+    let es = 1.0 - one_es
+    let q_div_one_es = std.f64.sin(beta) * qp / one_es
+    for _ in 0..10 {
+        let (sinphi, cosphi) = std.f64.sin_cos(phi)
+        let t = 1.0 - es * (sinphi * sinphi)
+        let delta = t * t / (2.0 * cosphi) * (q_div_one_es - sinphi / t - atanh(e * sinphi) / e)
+        if !std.f64.is_finite(delta) || std.f64.abs(delta) < 1e-15 {
+            break
+        }
+        phi += delta
+    }
+    phi
 }

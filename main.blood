@@ -9,6 +9,7 @@ priv fn usage_text() -> str {
 
     Usage:
       terrio-crs <SRC> --to <DST> <X> <Y> [Z]
+      terrio-crs <SRC> --to <DST> --bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>
       terrio-crs <SRC> --to <DST>              (reads `x y [z]` lines from stdin)
       terrio-crs --info <CRS>                  (inspect a CRS definition)
       terrio-crs --list                        (list built-in EPSG codes & projections)
@@ -19,6 +20,7 @@ priv fn usage_text() -> str {
       terrio-crs EPSG:32610 --to EPSG:4326 699960 3900000
       terrio-crs EPSG:4326 --to EPSG:5070 -96.0 39.0
       terrio-crs EPSG:27700 --to EPSG:4326 530000 180000
+      terrio-crs EPSG:3031 --to EPSG:4326 --bounds -1000000 -1000000 1000000 1000000
     """
 }
 
@@ -39,10 +41,20 @@ priv fn list_text() -> str {
       EPSG:2154           RGF93 v1 / Lambert-93
       EPSG:3031           WGS 84 / Antarctic Polar Stereographic
       EPSG:3413           WGS 84 / NSIDC Sea Ice Polar Stereographic North
+      EPSG:3995           WGS 84 / Arctic Polar Stereographic
+      EPSG:3035           ETRS89-extended / LAEA Europe
+      EPSG:28992          Amersfoort / RD New (Double Stereographic)
+      EPSG:2056           CH1903+ / LV95 (Swiss Oblique Mercator)
+      EPSG:5514           S-JTSK / Krovak East North
+      EPSG:6933           WGS 84 / NSIDC EASE-Grid 2.0 Global (CEA)
+      EPSG:8857           WGS 84 / Equal Earth Greenwich
+      EPSG:26931          NAD83 / Alaska zone 1 (Hotine Oblique Mercator)
       EPSG:27700          OSGB36 / British National Grid (7-param Helmert)
 
-    Supported +proj= methods:
-      longlat, merc, tmerc, utm, lcc, aea, stere
+    Supported +proj= methods (27):
+      longlat, merc, tmerc, utm, lcc, aea, stere, eqdc, laea, sterea, somerc,
+      cass, poly, eqc, sinu, bonne, mill, cea, eqearth, omerc, krovak,
+      mod_krovak, aeqd, ortho, geos, robin, eck4, natearth, moll, wag4, wag5
     """
 }
 
@@ -57,6 +69,7 @@ priv fn fmt_coord(v: f64, is_geo: bool) -> str {
 pub fn format_crs_info(c: Crs) -> str {
     let kind = if c.is_geographic { "geographic (degrees)" } else { "projected" }
     let epsg_line = if c.epsg is .Some(code) { "EPSG:$code" } else { "(custom PROJ)" }
+    let axes_line = if Crs.has_north_east_axis_order(c) { "North/East (authority)" } else { "East/North (XY)" }
     let a_str = ""
     std.text.push_f64_trimmed(mut a_str, c.ell.a, 4)
     let rf_str = if c.ell.es == 0.0 {
@@ -68,7 +81,7 @@ pub fn format_crs_info(c: Crs) -> str {
         s
     }
     let datum_line = if c.towgs84 is .Some(_) { "Helmert 7-parameter to WGS 84" } else { "none / WGS 84 equivalent" }
-    "Name:      ${c.name}\nCode:      $epsg_line\nKind:      $kind\nEllipsoid: a=$a_str m, 1/f=$rf_str\nDatum:     $datum_line\n"
+    "Name:      ${c.name}\nCode:      $epsg_line\nKind:      $kind\nAxes:      $axes_line\nEllipsoid: a=$a_str m, 1/f=$rf_str\nDatum:     $datum_line\n"
 }
 
 priv fn format_point_line(tf: Transform, x: f64, y: f64, z_opt: Option<f64>) -> str fails { terrio_crs.proj.CrsError } {
@@ -163,19 +176,32 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
         }
         return write_stdout(info)
     }
-    if args.len() < 3 || args[1] != "--to" {
+    let always_xy = true
+    let clean_args: Vec<str> = []
+    for a in args {
+        if a == "--authority-order" {
+            always_xy = false
+        } else {
+            clean_args.push(a.clone())
+        }
+    }
+    if clean_args.len() < 3 || clean_args[1] != "--to" {
         std.sys.Stdio.eprintln("error: expected `<SRC> --to <DST> [<X> <Y> [Z]]`")
         return 2
     }
-    let src_spec = args[0]
-    let dst_spec = args[2]
-    let tf = Transform.from_specs(src_spec, dst_spec) catch {
+    let src_spec = clean_args[0]
+    let dst_spec = clean_args[2]
+    let tf = try {
+        let sc = Crs.parse(src_spec)?
+        let dc = Crs.parse(dst_spec)?
+        Transform.with_options(sc, dc, TransformOptions { always_xy })
+    } catch {
         terrio_crs.proj.CrsError { message } => {
             std.sys.Stdio.eprintln("error: $message")
             return 1
         }
     }
-    if args.len() == 3 {
+    if clean_args.len() == 3 {
         let stdin_text = try {
             let bytes = std.sys.Stdio.read_all_bytes(16_777_216)?
             bytes.to_str()?
@@ -197,15 +223,35 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
         }
         return write_stdout(result)
     }
-    if args.len() != 5 && args.len() != 6 {
+    if clean_args.len() == 8 && clean_args[3] == "--bounds" {
+        let line = try {
+            let min_x = parse_coord_arg(clean_args[4], "min_x")?
+            let min_y = parse_coord_arg(clean_args[5], "min_y")?
+            let max_x = parse_coord_arg(clean_args[6], "max_x")?
+            let max_y = parse_coord_arg(clean_args[7], "max_y")?
+            let out_b = Transform.transform_bounds(tf, terrio_crs.proj.Bounds2 { min_x, min_y, max_x, max_y })?
+            let s0 = fmt_coord(out_b.min_x, tf.dst.is_geographic)
+            let s1 = fmt_coord(out_b.min_y, tf.dst.is_geographic)
+            let s2 = fmt_coord(out_b.max_x, tf.dst.is_geographic)
+            let s3 = fmt_coord(out_b.max_y, tf.dst.is_geographic)
+            "$s0 $s1 $s2 $s3\n"
+        } catch {
+            terrio_crs.proj.CrsError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                return 1
+            }
+        }
+        return write_stdout(line)
+    }
+    if clean_args.len() != 5 && clean_args.len() != 6 {
         std.sys.Stdio.eprintln("error: expected 2 or 3 coordinates (`<X> <Y> [Z]`)")
         return 2
     }
     let line = try {
-        let x = parse_coord_arg(args[3], "x")?
-        let y = parse_coord_arg(args[4], "y")?
-        let z_opt: Option<f64> = if args.len() == 6 {
-            .Some(parse_coord_arg(args[5], "z")?)
+        let x = parse_coord_arg(clean_args[3], "x")?
+        let y = parse_coord_arg(clean_args[4], "y")?
+        let z_opt: Option<f64> = if clean_args.len() == 6 {
+            .Some(parse_coord_arg(clean_args[5], "z")?)
         } else {
             .None
         }

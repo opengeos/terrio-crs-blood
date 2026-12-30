@@ -1,5 +1,6 @@
-// CRS representation, EPSG registry, PROJ string parser, and coordinate transforms.
-// Minimal Blood port of terrio-crs (MIT license).
+// CRS representation, EPSG registry, PROJ string parser, semantic equality,
+// axis-order options, coordinate transforms, and densified bounds transforms.
+// Ported from terrio-crs (MIT license).
 
 namespace terrio_crs
 
@@ -23,12 +24,27 @@ pub struct Crs {
     pub towgs84: Option<terrio_crs.datum.Helmert>
     /// True for geographic (longitude/latitude in degrees) CRSs.
     pub is_geographic: bool
+    /// True if official authority axis order is North/East (e.g. EPSG:4326 lat, lon).
+    pub north_east_axes: bool
+}
+
+/// Options controlling coordinate transformation axis handling.
+@derive(Copy)
+pub struct TransformOptions {
+    /// When `true` (default), use GIS `(x/lon, y/lat)` order regardless of authority axis order.
+    /// When `false`, honor authority axis order (`lat, lon` for EPSG geographic CRSs).
+    pub always_xy: bool
+}
+
+pub fn TransformOptions.default() -> TransformOptions {
+    TransformOptions { always_xy: true }
 }
 
 /// Reusable coordinate transformation between a source CRS and a destination CRS.
 pub struct Transform {
     pub src: Crs
     pub dst: Crs
+    pub always_xy: bool
 }
 
 priv fn utm_lam0(zone: u32) -> f64 {
@@ -157,7 +173,7 @@ priv fn resolve_ellipsoid(params: Map<str, str>) -> terrio_crs.math.Ell fails { 
             "NAD83" | "ETRS89" => return terrio_crs.math.Ell.grs80()
             "NAD27" => return terrio_crs.math.Ell.from_a_b(6378206.4, 6356583.8)
             "OSGB36" => return terrio_crs.math.Ell.from_a_rf(6377563.396, 299.3249646)
-            "potsdam" => return terrio_crs.math.Ell.from_a_rf(6377397.155, 299.1528128)
+            "potsdam" | "CH1903" | "CH1903+" => return terrio_crs.math.Ell.from_a_rf(6377397.155, 299.1528128)
             "ED50" => return terrio_crs.math.Ell.from_a_rf(6378388.0, 297.0)
             _ => fail terrio_crs.proj.CrsError { message: "unknown datum: $d" }
         }
@@ -175,13 +191,41 @@ priv fn resolve_towgs84(params: Map<str, str>) -> Option<terrio_crs.datum.Helmer
             "potsdam" => return .Some(terrio_crs.datum.Helmert.from_towgs84(598.1, 73.7, 418.2, 0.202, 0.045, -2.455, 6.7))
             "ED50" => return .Some(terrio_crs.datum.Helmert.from_towgs84(-87.0, -98.0, -121.0, 0.0, 0.0, 0.0, 0.0))
             "NAD27" => return .Some(terrio_crs.datum.Helmert.from_towgs84(-8.0, 160.0, 176.0, 0.0, 0.0, 0.0, 0.0))
+            "CH1903" | "CH1903+" => return .Some(terrio_crs.datum.Helmert.from_towgs84(674.374, 15.056, 405.346, 0.0, 0.0, 0.0, 0.0))
             _ => return .None
         }
     }
     .None
 }
 
-/// Build a CRS from a PROJ string (for example `"+proj=lcc +lat_1=49 +lat_2=44 +lat_0=46.5 +lon_0=3 +x_0=700000 +y_0=6600000 +ellps=GRS80"`).
+priv fn mk_projected(
+    spec: str,
+    ell: terrio_crs.math.Ell,
+    move proj: terrio_crs.proj.Projection,
+    lam0: f64,
+    x0: f64,
+    y0: f64,
+    to_meter: f64,
+    pm_rad: f64,
+    move towgs84: Option<terrio_crs.datum.Helmert>,
+) -> Crs {
+    Crs {
+        name: spec.clone()
+        epsg: .None
+        ell
+        proj
+        lam0
+        x0
+        y0
+        to_meter
+        pm_rad
+        towgs84
+        is_geographic: false
+        north_east_axes: false
+    }
+}
+
+/// Build a CRS from a PROJ string.
 pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
     let params = parse_proj_tokens(spec)
     let .Some(proj_name) = param_str(params, "proj") else {
@@ -230,39 +274,16 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
             pm_rad
             towgs84
             is_geographic: true
+            north_east_axes: false
         }
         "merc" => {
             let lat_ts = param_angle(params, "lat_ts")?
             let m = terrio_crs.proj.Merc.new(ell, k0, lat_ts)?
-            Crs {
-                name: spec.clone()
-                epsg: .None
-                ell
-                proj: .Merc(m)
-                lam0
-                x0
-                y0
-                to_meter
-                pm_rad
-                towgs84
-                is_geographic: false
-            }
+            mk_projected(spec, ell, move .Merc(m), lam0, x0, y0, to_meter, pm_rad, move towgs84)
         }
         "tmerc" => {
             let tm = terrio_crs.proj.Tmerc.new(ell, k0, phi0)
-            Crs {
-                name: spec.clone()
-                epsg: .None
-                ell
-                proj: .Tmerc(tm)
-                lam0
-                x0
-                y0
-                to_meter
-                pm_rad
-                towgs84
-                is_geographic: false
-            }
+            mk_projected(spec, ell, move .Tmerc(tm), lam0, x0, y0, to_meter, pm_rad, move towgs84)
         }
         "utm" => {
             let .Some(zone_str) = param_str(params, "zone") else {
@@ -277,19 +298,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
             let south = params.contains("south")
             let utm_y0 = if south { 10_000_000.0 } else { 0.0 }
             let tm = terrio_crs.proj.Tmerc.new(ell, 0.9996, 0.0)
-            Crs {
-                name: spec.clone()
-                epsg: .None
-                ell
-                proj: .Tmerc(tm)
-                lam0: utm_lam0(zone)
-                x0: 500_000.0
-                y0: utm_y0
-                to_meter
-                pm_rad
-                towgs84
-                is_geographic: false
-            }
+            mk_projected(spec, ell, move .Tmerc(tm), utm_lam0(zone), 500_000.0, utm_y0, to_meter, pm_rad, move towgs84)
         }
         "lcc" => {
             let phi1 = param_angle(params, "lat_1")? ?? 0.0
@@ -301,54 +310,141 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
                 0.0
             }
             let lcc = terrio_crs.proj.Lcc.new(ell, phi0, phi1, phi2, k0)?
-            Crs {
-                name: spec.clone()
-                epsg: .None
-                ell
-                proj: .Lcc(lcc)
-                lam0
-                x0
-                y0
-                to_meter
-                pm_rad
-                towgs84
-                is_geographic: false
-            }
+            mk_projected(spec, ell, move .Lcc(lcc), lam0, x0, y0, to_meter, pm_rad, move towgs84)
         }
         "aea" => {
             let phi1 = param_angle(params, "lat_1")? ?? 0.0
             let phi2 = param_angle(params, "lat_2")? ?? 0.0
             let aea = terrio_crs.proj.Aea.new(ell, phi0, phi1, phi2)?
-            Crs {
-                name: spec.clone()
-                epsg: .None
-                ell
-                proj: .Aea(aea)
-                lam0
-                x0
-                y0
-                to_meter
-                pm_rad
-                towgs84
-                is_geographic: false
-            }
+            mk_projected(spec, ell, move .Aea(aea), lam0, x0, y0, to_meter, pm_rad, move towgs84)
         }
         "stere" => {
             let lat_ts = param_angle(params, "lat_ts")?
             let st = terrio_crs.proj.Stere.new(ell, phi0, k0, lat_ts)
-            Crs {
-                name: spec.clone()
-                epsg: .None
+            mk_projected(spec, ell, move .Stere(st), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "eqdc" => {
+            let phi1 = param_angle(params, "lat_1")? ?? 0.0
+            let phi2 = param_angle(params, "lat_2")? ?? 0.0
+            let eq = terrio_crs.proj.Eqdc.new(ell, phi0, phi1, phi2)?
+            mk_projected(spec, ell, move .Eqdc(eq), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "laea" => {
+            let l = terrio_crs.proj.Laea.new(ell, phi0)
+            mk_projected(spec, ell, move .Laea(l), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "sterea" => {
+            let st = terrio_crs.proj.Sterea.new(ell, phi0, k0)?
+            mk_projected(spec, ell, move .Sterea(st), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "somerc" => {
+            let so = terrio_crs.proj.Somerc.new(ell, phi0, k0)
+            mk_projected(spec, ell, move .Somerc(so), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "cass" => {
+            let cs = terrio_crs.proj.Cass.new(ell, phi0, params.contains("hyperbolic"))
+            mk_projected(spec, ell, move .Cass(cs), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "poly" => {
+            let po = terrio_crs.proj.Poly.new(ell, phi0)
+            mk_projected(spec, ell, move .Poly(po), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "eqc" => {
+            let phi1 = param_angle(params, "lat_ts")? ?? 0.0
+            let eq = terrio_crs.proj.Eqc.new(ell, phi0, phi1)?
+            mk_projected(spec, ell, move .Eqc(eq), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "sinu" => {
+            let si = terrio_crs.proj.Sinu.new(ell)
+            mk_projected(spec, ell, move .Sinu(si), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "bonne" => {
+            let phi1 = param_angle(params, "lat_1")? ?? 0.0
+            let bn = terrio_crs.proj.Bonne.new(ell, phi1)?
+            mk_projected(spec, ell, move .Bonne(bn), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "mill" => {
+            let m = terrio_crs.proj.Mill.new(ell)
+            mk_projected(spec, ell, move .Mill(m), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "cea" => {
+            let lat_ts = param_angle(params, "lat_ts")?
+            let c = terrio_crs.proj.Cea.new(ell, k0, lat_ts)?
+            mk_projected(spec, ell, move .Cea(c), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "eqearth" => {
+            let eq = terrio_crs.proj.EqEarth.new(ell)
+            mk_projected(spec, ell, move .EqEarth(eq), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "omerc" => {
+            let cfg = terrio_crs.proj.OmercConfig {
                 ell
-                proj: .Stere(st)
-                lam0
-                x0
-                y0
-                to_meter
-                pm_rad
-                towgs84
-                is_geographic: false
+                phi0
+                k0
+                lamc: param_angle(params, "lonc")? ?? 0.0
+                alpha: param_angle(params, "alpha")?
+                gamma: param_angle(params, "gamma")?
+                lam1: param_angle(params, "lon_1")? ?? 0.0
+                phi1: param_angle(params, "lat_1")? ?? 0.0
+                lam2: param_angle(params, "lon_2")? ?? 0.0
+                phi2: param_angle(params, "lat_2")? ?? 0.0
+                no_rot: params.contains("no_rot")
+                no_off: params.contains("no_uoff") || params.contains("no_off")
             }
+            let setup = terrio_crs.proj.Omerc.new(cfg)?
+            mk_projected(spec, ell, move .Omerc(setup.proj), setup.lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "krovak" | "mod_krovak" => {
+            let kr_phi0 = param_angle(params, "lat_0")? ?? 0.863937979737193
+            let kr_lam0 = param_angle(params, "lon_0")? ?? (0.7417649320975901 - 0.308341501185665)
+            let kr_k0 = if params.contains("k") || params.contains("k_0") { k0 } else { 0.9999 }
+            let czech = params.contains("czech")
+            let sign = if czech { 1.0 } else { -1.0 }
+            let cfg = terrio_crs.proj.KrovakConfig {
+                ell
+                phi0: kr_phi0
+                k0: kr_k0
+                czech
+                modified: proj_name == "mod_krovak"
+            }
+            let kr = terrio_crs.proj.Krovak.new(cfg)?
+            mk_projected(spec, ell, move .Krovak(kr), kr_lam0, x0 * sign, y0 * sign, to_meter, pm_rad, move towgs84)
+        }
+        "aeqd" => {
+            let ae = terrio_crs.proj.Aeqd.new(ell, phi0, params.contains("guam"))
+            mk_projected(spec, ell, move .Aeqd(ae), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "ortho" => {
+            let alpha = param_angle(params, "alpha")? ?? 0.0
+            let o = terrio_crs.proj.Ortho.new(ell, phi0, alpha, k0)
+            mk_projected(spec, ell, move .Ortho(o), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "geos" => {
+            let .Some(h) = param_f64(params, "h")? else {
+                fail terrio_crs.proj.CrsError { message: "geos requires +h=<satellite height in metres>" }
+            }
+            let sweep_x = match param_str(params, "sweep") {
+                .None => false
+                .Some("y") => false
+                .Some("x") => true
+                .Some(other) => fail terrio_crs.proj.CrsError { message: "geos +sweep must be x or y, got: $other" }
+            }
+            let g = terrio_crs.proj.Geos.new(ell, h, sweep_x)?
+            mk_projected(spec, ell, move .Geos(g), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "robin" => {
+            mk_projected(spec, ell, move .Robin, lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "eck4" => {
+            let e = terrio_crs.proj.Eck4 { over: params.contains("over") }
+            mk_projected(spec, ell, move .Eck4(e), lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "natearth" => {
+            mk_projected(spec, ell, move .Natearth, lam0, x0, y0, to_meter, pm_rad, move towgs84)
+        }
+        "moll" | "wag4" | "wag5" => {
+            let m = terrio_crs.proj.Moll.new(proj_name)
+            mk_projected(spec, ell, move .Moll(m), lam0, x0, y0, to_meter, pm_rad, move towgs84)
         }
         _ => fail terrio_crs.proj.CrsError { message: "unsupported projection: +proj=$proj_name" }
     }
@@ -377,30 +473,29 @@ pub fn Crs.from_epsg(code: u32) -> Crs fails { terrio_crs.proj.CrsError } {
     match code {
         4326 => {
             let c = Crs.from_proj("+proj=longlat +datum=WGS84")?
-            Crs { name: "WGS 84", epsg: .Some(4326), ..c }
+            Crs { name: "WGS 84", epsg: .Some(4326), north_east_axes: true, ..c }
         }
         4269 => {
             let c = Crs.from_proj("+proj=longlat +datum=NAD83")?
-            Crs { name: "NAD83", epsg: .Some(4269), ..c }
+            Crs { name: "NAD83", epsg: .Some(4269), north_east_axes: true, ..c }
         }
         4258 => {
             let c = Crs.from_proj("+proj=longlat +datum=ETRS89")?
-            Crs { name: "ETRS89", epsg: .Some(4258), ..c }
+            Crs { name: "ETRS89", epsg: .Some(4258), north_east_axes: true, ..c }
         }
         4267 => {
             let c = Crs.from_proj("+proj=longlat +datum=NAD27")?
-            Crs { name: "NAD27", epsg: .Some(4267), ..c }
+            Crs { name: "NAD27", epsg: .Some(4267), north_east_axes: true, ..c }
         }
         4230 => {
             let c = Crs.from_proj("+proj=longlat +datum=ED50")?
-            Crs { name: "ED50", epsg: .Some(4230), ..c }
+            Crs { name: "ED50", epsg: .Some(4230), north_east_axes: true, ..c }
         }
         4314 => {
             let c = Crs.from_proj("+proj=longlat +datum=potsdam")?
-            Crs { name: "DHDN", epsg: .Some(4314), ..c }
+            Crs { name: "DHDN", epsg: .Some(4314), north_east_axes: true, ..c }
         }
         3857 => {
-            // Pseudo-Mercator: sphere of radius 6378137 m, zero datum shift to WGS 84.
             let c = Crs.from_proj("+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m")?
             Crs { name: "WGS 84 / Pseudo-Mercator", epsg: .Some(3857), ..c }
         }
@@ -419,6 +514,38 @@ pub fn Crs.from_epsg(code: u32) -> Crs fails { terrio_crs.proj.CrsError } {
         3413 => {
             let c = Crs.from_proj("+proj=stere +lat_0=90 +lat_ts=70 +lon_0=-45 +x_0=0 +y_0=0 +datum=WGS84 +units=m")?
             Crs { name: "WGS 84 / NSIDC Sea Ice Polar Stereographic North", epsg: .Some(3413), ..c }
+        }
+        3995 => {
+            let c = Crs.from_proj("+proj=stere +lat_0=90 +lat_ts=71 +lon_0=0 +x_0=0 +y_0=0 +datum=WGS84 +units=m")?
+            Crs { name: "WGS 84 / Arctic Polar Stereographic", epsg: .Some(3995), ..c }
+        }
+        3035 => {
+            let c = Crs.from_proj("+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 +ellps=GRS80 +units=m")?
+            Crs { name: "ETRS89-extended / LAEA Europe", epsg: .Some(3035), north_east_axes: true, ..c }
+        }
+        28992 => {
+            let c = Crs.from_proj("+proj=sterea +lat_0=52.15616055555555 +lon_0=5.38763888888889 +k=0.9999079 +x_0=155000 +y_0=463000 +ellps=bessel +towgs84=565.4171,50.3319,465.5524,-0.398957388243134,0.343987817378283,-1.87740163998045,4.0725 +units=m")?
+            Crs { name: "Amersfoort / RD New", epsg: .Some(28992), ..c }
+        }
+        2056 => {
+            let c = Crs.from_proj("+proj=somerc +lat_0=46.95240555555556 +lon_0=7.439583333333333 +k_0=1 +x_0=2600000 +y_0=1200000 +ellps=bessel +towgs84=674.374,15.056,405.346,0,0,0,0 +units=m")?
+            Crs { name: "CH1903+ / LV95", epsg: .Some(2056), ..c }
+        }
+        5514 => {
+            let c = Crs.from_proj("+proj=krovak +lat_0=49.5 +lon_0=24.83333333333333 +alpha=30.28813975277778 +k=0.9999 +x_0=0 +y_0=0 +ellps=bessel +towgs84=570.8,85.7,462.8,4.998,1.587,5.261,3.56 +units=m")?
+            Crs { name: "S-JTSK / Krovak East North", epsg: .Some(5514), ..c }
+        }
+        6933 => {
+            let c = Crs.from_proj("+proj=cea +lat_ts=30 +lon_0=0 +x_0=0 +y_0=0 +datum=WGS84 +units=m")?
+            Crs { name: "WGS 84 / NSIDC EASE-Grid 2.0 Global", epsg: .Some(6933), ..c }
+        }
+        8857 => {
+            let c = Crs.from_proj("+proj=eqearth +lon_0=0 +x_0=0 +y_0=0 +datum=WGS84 +units=m")?
+            Crs { name: "WGS 84 / Equal Earth Greenwich", epsg: .Some(8857), ..c }
+        }
+        26931 => {
+            let c = Crs.from_proj("+proj=omerc +no_uoff +lat_0=57 +lonc=-133.6666666666667 +alpha=323.1301023611111 +gamma=323.1301023611111 +k=0.9999 +x_0=5000000 +y_0=-5000000 +datum=NAD83 +units=m")?
+            Crs { name: "NAD83 / Alaska zone 1", epsg: .Some(26931), ..c }
         }
         27700 => {
             let c = Crs.from_proj("+proj=tmerc +lat_0=49 +lon_0=-2 +k=0.9996012717 +x_0=400000 +y_0=-100000 +datum=OSGB36 +units=m")?
@@ -446,7 +573,14 @@ pub fn Crs.parse(raw: str) -> Crs fails { terrio_crs.proj.CrsError } {
         return Crs.from_epsg(code)?
     }
     match lower {
-        "wgs84" | "crs84" | "ogc:crs84" => Crs.from_epsg(4326)?
+        "wgs84" | "crs84" | "ogc:crs84" => {
+            let c = Crs.from_epsg(4326)?
+            if lower == "crs84" || lower == "ogc:crs84" {
+                Crs { north_east_axes: false, ..c }
+            } else {
+                c
+            }
+        }
         "nad83" => Crs.from_epsg(4269)?
         "etrs89" => Crs.from_epsg(4258)?
         "nad27" => Crs.from_epsg(4267)?
@@ -455,16 +589,93 @@ pub fn Crs.parse(raw: str) -> Crs fails { terrio_crs.proj.CrsError } {
     }
 }
 
-/// Create a coordinate transformation from `src` to `dst`.
+/// Whether this CRS has North/East (e.g. latitude-first) authority axis order.
+pub fn Crs.has_north_east_axis_order(c: Crs) -> bool {
+    c.north_east_axes
+}
+
+priv fn approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn helmert_eq(a: Option<terrio_crs.datum.Helmert>, b: Option<terrio_crs.datum.Helmert>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(ha), .Some(hb)) =>
+            approx(ha.t.x, hb.t.x, 1e-6)
+                && approx(ha.t.y, hb.t.y, 1e-6)
+                && approx(ha.t.z, hb.t.z, 1e-6)
+                && approx(ha.scale, hb.scale, 1e-12)
+                && approx(ha.r.r01, hb.r.r01, 1e-11)
+                && approx(ha.r.r02, hb.r.r02, 1e-11)
+                && approx(ha.r.r12, hb.r.r12, 1e-11)
+        _ => false
+    }
+}
+
+/// Semantic equality of two CRSs (ignoring display name and EPSG label).
+pub fn Crs.equivalent(a: Crs, b: Crs) -> bool {
+    if a.is_geographic != b.is_geographic {
+        return false
+    }
+    if !terrio_crs.math.Ell.eq_approx(a.ell, b.ell) {
+        return false
+    }
+    if !approx(a.pm_rad, b.pm_rad, 1e-11) {
+        return false
+    }
+    if !helmert_eq(a.towgs84.clone(), b.towgs84.clone()) {
+        return false
+    }
+    if a.is_geographic {
+        return true
+    }
+    if terrio_crs.proj.Projection.method_name(a.proj) != terrio_crs.proj.Projection.method_name(b.proj) {
+        return false
+    }
+    if !approx(a.lam0, b.lam0, 1e-11)
+        || !approx(a.x0, b.x0, 1e-6)
+        || !approx(a.y0, b.y0, 1e-6)
+        || !approx(a.to_meter, b.to_meter, 1e-12)
+    {
+        return false
+    }
+    // Verify identical forward projection at two probe points near central meridian.
+    let p1a = terrio_crs.proj.Projection.fwd(a.proj, 0.01, 0.5)
+    let p1b = terrio_crs.proj.Projection.fwd(b.proj, 0.01, 0.5)
+    match (p1a, p1b) {
+        (.Some(qa), .Some(qb)) => {
+            if !approx(qa.x, qb.x, 1e-9) || !approx(qa.y, qb.y, 1e-9) {
+                return false
+            }
+        }
+        (.None, .None) => ()
+        _ => return false
+    }
+    let p2a = terrio_crs.proj.Projection.fwd(a.proj, -0.02, -0.4)
+    let p2b = terrio_crs.proj.Projection.fwd(b.proj, -0.02, -0.4)
+    match (p2a, p2b) {
+        (.Some(qa), .Some(qb)) => approx(qa.x, qb.x, 1e-9) && approx(qa.y, qb.y, 1e-9)
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+/// Create a coordinate transformation from `src` to `dst` (GIS `(x/lon, y/lat)` order).
 pub fn Transform.new(src: Crs, dst: Crs) -> Transform {
-    Transform { src: src.clone(), dst: dst.clone() }
+    Transform { src: src.clone(), dst: dst.clone(), always_xy: true }
+}
+
+/// Create a coordinate transformation with explicit axis-order options.
+pub fn Transform.with_options(src: Crs, dst: Crs, opts: TransformOptions) -> Transform {
+    Transform { src: src.clone(), dst: dst.clone(), always_xy: opts.always_xy }
 }
 
 /// Build a coordinate transformation directly from two CRS strings.
 pub fn Transform.from_specs(src_spec: str, dst_spec: str) -> Transform fails { terrio_crs.proj.CrsError } {
     let src = Crs.parse(src_spec)?
     let dst = Crs.parse(dst_spec)?
-    Transform { src, dst }
+    Transform { src, dst, always_xy: true }
 }
 
 priv fn crs_to_geodetic_rad(c: Crs, x: f64, y: f64) -> terrio_crs.proj.Point2 fails { terrio_crs.proj.CrsError } {
@@ -507,8 +718,11 @@ priv fn needs_datum_pivot(src: Crs, dst: Crs) -> bool {
     false
 }
 
-/// Transform a 3D coordinate `(x, y, z)`. Geographic coordinates use `(lon_deg, lat_deg, h_m)`.
-pub fn Transform.transform_3d(tf: Transform, x: f64, y: f64, z: f64) -> terrio_crs.proj.Point3 fails { terrio_crs.proj.CrsError } {
+/// Transform a 3D coordinate `(x, y, z)`. Honors `always_xy` (default `true` = lon/easting first).
+pub fn Transform.transform_3d(tf: Transform, x_in: f64, y_in: f64, z: f64) -> terrio_crs.proj.Point3 fails { terrio_crs.proj.CrsError } {
+    let swap_src = !tf.always_xy && tf.src.north_east_axes
+    let x = if swap_src { y_in } else { x_in }
+    let y = if swap_src { x_in } else { y_in }
     let geo = crs_to_geodetic_rad(tf.src, x, y)?
     let lon = geo.x
     let lat = geo.y
@@ -532,10 +746,15 @@ pub fn Transform.transform_3d(tf: Transform, x: f64, y: f64, z: f64) -> terrio_c
         }
     }
     let out = geodetic_rad_to_crs(tf.dst, lon, lat)?
-    terrio_crs.proj.Point3 { x: out.x, y: out.y, z: h }
+    let swap_dst = !tf.always_xy && tf.dst.north_east_axes
+    if swap_dst {
+        terrio_crs.proj.Point3 { x: out.y, y: out.x, z: h }
+    } else {
+        terrio_crs.proj.Point3 { x: out.x, y: out.y, z: h }
+    }
 }
 
-/// Transform a 2D coordinate `(x, y)`. Geographic coordinates use `(lon_deg, lat_deg)`.
+/// Transform a 2D coordinate `(x, y)`.
 pub fn Transform.transform_2d(tf: Transform, x: f64, y: f64) -> terrio_crs.proj.Point2 fails { terrio_crs.proj.CrsError } {
     let p = Transform.transform_3d(tf, x, y, 0.0)?
     terrio_crs.proj.Point2 { x: p.x, y: p.y }
@@ -548,4 +767,119 @@ pub fn Transform.transform_batch(tf: Transform, pts: [terrio_crs.proj.Point2]) -
         out.push(Transform.transform_2d(tf, p.x, p.y)?)
     }
     out
+}
+
+/// Transform a 2D bounding box with 21 interior points per edge (matching GDAL / `terrio-crs`).
+pub fn Transform.transform_bounds(tf: Transform, b: terrio_crs.proj.Bounds2) -> terrio_crs.proj.Bounds2 fails { terrio_crs.proj.CrsError } {
+    Transform.transform_bounds_densified(tf, b, 21)?
+}
+
+/// Transform a 2D bounding box with `densify` interior points per edge.
+/// Detects antimeridian crossings and enclosed poles when targeting a geographic CRS.
+pub fn Transform.transform_bounds_densified(
+    tf: Transform,
+    b: terrio_crs.proj.Bounds2,
+    densify: u64,
+) -> terrio_crs.proj.Bounds2 fails { terrio_crs.proj.CrsError } {
+    if densify > 65_536 {
+        fail terrio_crs.proj.CrsError { message: "densify count must not exceed 65536 interior points per edge" }
+    }
+    let steps = densify + 1
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    let dst_swap = !tf.always_xy && tf.dst.north_east_axes
+    let check_antimeridian = tf.dst.is_geographic && !Crs.equivalent(tf.src, tf.dst)
+    let crossed = false
+    let prev_lon: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let has_prev: [bool; 4] = [false, false, false, false]
+
+    for i in 0u64..(steps + 1) {
+        let t = i.to_f64() / steps.to_f64()
+        let x = b.min_x + (b.max_x - b.min_x) * t
+        let y = b.min_y + (b.max_y - b.min_y) * t
+        let edge_pts: [terrio_crs.proj.Point2; 4] = [
+            terrio_crs.proj.Point2 { x, y: b.min_y },
+            terrio_crs.proj.Point2 { x, y: b.max_y },
+            terrio_crs.proj.Point2 { x: b.min_x, y },
+            terrio_crs.proj.Point2 { x: b.max_x, y },
+        ]
+        for edge in 0u64..4 {
+            let pt = edge_pts[edge]
+            let res = try Transform.transform_2d(tf, pt.x, pt.y)
+            match res {
+                .Ok(tp) => {
+                    if std.f64.is_finite(tp.x) && std.f64.is_finite(tp.y) {
+                        min_x = std.f64.min(min_x, tp.x)
+                        min_y = std.f64.min(min_y, tp.y)
+                        max_x = std.f64.max(max_x, tp.x)
+                        max_y = std.f64.max(max_y, tp.y)
+                        if check_antimeridian {
+                            let lon = if dst_swap { tp.y } else { tp.x }
+                            if has_prev[edge] && std.f64.abs(lon - prev_lon[edge]) > 180.0 {
+                                crossed = true
+                            }
+                            prev_lon[edge] = lon
+                            has_prev[edge] = true
+                        }
+                    } else {
+                        has_prev[edge] = false
+                    }
+                }
+                .Err(_) => {
+                    has_prev[edge] = false
+                }
+            }
+        }
+    }
+
+    if !std.f64.is_finite(min_x) {
+        fail terrio_crs.proj.CrsError { message: "no point of the bounds could be transformed" }
+    }
+
+    if crossed {
+        if dst_swap {
+            min_y = -180.0
+            max_y = 180.0
+        } else {
+            min_x = -180.0
+            max_x = 180.0
+        }
+    }
+
+    // If transforming from projected to geographic, probe whether either pole falls inside the box.
+    if !tf.src.is_geographic && tf.dst.is_geographic {
+        let rev = Transform { src: tf.dst.clone(), dst: tf.src.clone(), always_xy: tf.always_xy }
+        let poles: [f64; 2] = [90.0, -90.0]
+        for pi in 0u64..2 {
+            let pole_lat = poles[pi]
+            let px = if dst_swap { pole_lat } else { 0.0 }
+            let py = if dst_swap { 0.0 } else { pole_lat }
+            let r = try Transform.transform_2d(rev, px, py)
+            if r is .Ok(sp) {
+                if sp.x > b.min_x && sp.x < b.max_x && sp.y > b.min_y && sp.y < b.max_y {
+                    let check_back = try Transform.transform_2d(tf, sp.x, sp.y)
+                    if check_back is .Ok(bp) {
+                        let back_lat = if dst_swap { bp.x } else { bp.y }
+                        if std.f64.abs(back_lat - pole_lat) < 1e-6 {
+                            if dst_swap {
+                                min_x = std.f64.min(min_x, pole_lat)
+                                max_x = std.f64.max(max_x, pole_lat)
+                                min_y = -180.0
+                                max_y = 180.0
+                            } else {
+                                min_y = std.f64.min(min_y, pole_lat)
+                                max_y = std.f64.max(max_y, pole_lat)
+                                min_x = -180.0
+                                max_x = 180.0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    terrio_crs.proj.Bounds2 { min_x, min_y, max_x, max_y }
 }

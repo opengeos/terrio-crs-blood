@@ -179,3 +179,195 @@ test "property: Helmert 7-parameter datum transform round-trips in 3D" (seed: u6
     assert_near(back.y, lat, 1e-8)
     assert_near(back.z, z, 1e-3)
 }
+
+test "Mlfn and authalic latitude round-trip on WGS 84" {
+    let wgs = terrio_crs.math.Ell.wgs84()
+    let m = terrio_crs.math.Mlfn.new(wgs.es)
+    let phi = terrio_crs.math.deg_to_rad(47.5)
+    let (s, c) = std.f64.sin_cos(phi)
+    let dist = terrio_crs.math.Mlfn.mlfn(m, phi, s, c)
+    assert_near(terrio_crs.math.Mlfn.inv(m, dist), phi, 1e-13)
+
+    let inv_apa = terrio_crs.math.authset(wgs.es)
+    let qp = terrio_crs.math.qsfn(1.0, wgs.e, wgs.one_es)
+    let beta = std.f64.asin(terrio_crs.math.qsfn(std.f64.sin(phi), wgs.e, wgs.one_es) / qp)
+    let back = terrio_crs.math.authlat_inverse(beta, inv_apa, wgs.e, wgs.one_es, qp)
+    assert_near(back, phi, 1e-13)
+}
+
+test "ETRS89 LAEA Europe (EPSG:3035), EASE-Grid 2.0 (EPSG:6933), Equal Earth (EPSG:8857) match terrio" {
+    let tf_laea = Transform.from_specs("EPSG:4326", "EPSG:3035")?
+    let p_laea = Transform.transform_2d(tf_laea, 13.405, 52.52)?
+    assert_near(p_laea.x, 4552036.45015454, 1e-4)
+    assert_near(p_laea.y, 3273268.273568065, 1e-4)
+    let inv_laea = Transform.from_specs("EPSG:3035", "EPSG:4326")?
+    let b_laea = Transform.transform_2d(inv_laea, p_laea.x, p_laea.y)?
+    assert_near(b_laea.x, 13.405, 1e-9)
+    assert_near(b_laea.y, 52.52, 1e-9)
+
+    let tf_cea = Transform.from_specs("EPSG:4326", "EPSG:6933")?
+    let p_cea = Transform.transform_2d(tf_cea, 10.0, 45.0)?
+    assert_near(p_cea.x, 964862.802508965, 1e-4)
+    assert_near(p_cea.y, 5180102.328839251, 1e-4)
+    let inv_cea = Transform.from_specs("EPSG:6933", "EPSG:4326")?
+    let b_cea = Transform.transform_2d(inv_cea, p_cea.x, p_cea.y)?
+    assert_near(b_cea.x, 10.0, 1e-9)
+    assert_near(b_cea.y, 45.0, 1e-9)
+
+    let tf_ee = Transform.from_specs("EPSG:4326", "EPSG:8857")?
+    let p_ee = Transform.transform_2d(tf_ee, -73.9857, 40.7484)?
+    assert_near(p_ee.x, -6257371.223327986, 1e-4)
+    assert_near(p_ee.y, 5004270.145919267, 1e-4)
+    let inv_ee = Transform.from_specs("EPSG:8857", "EPSG:4326")?
+    let b_ee = Transform.transform_2d(inv_ee, p_ee.x, p_ee.y)?
+    assert_near(b_ee.x, -73.9857, 1e-9)
+    assert_near(b_ee.y, 40.7484, 1e-9)
+}
+
+test "RD New (EPSG:28992), Swiss LV95 (EPSG:2056), Krovak (EPSG:5514), Alaska omerc (EPSG:26931) match terrio" {
+    let tf_rd = Transform.from_specs("EPSG:4326", "EPSG:28992")?
+    let p_rd = Transform.transform_2d(tf_rd, 4.9041, 52.3676)?
+    assert_near(p_rd.x, 122096.80926421307, 1.0)
+    assert_near(p_rd.y, 486744.86099182843, 1.0)
+
+    let tf_ch = Transform.from_specs("EPSG:4326", "EPSG:2056")?
+    let p_ch = Transform.transform_2d(tf_ch, 8.5417, 47.3769)?
+    assert_near(p_ch.x, 2683303.8937390875, 1.0)
+    assert_near(p_ch.y, 1247925.6278982032, 1.0)
+
+    let tf_kr = Transform.from_specs("EPSG:4326", "EPSG:5514")?
+    let p_kr = Transform.transform_2d(tf_kr, 14.4378, 50.0755)?
+    assert_near(p_kr.x, -741817.7721056223, 2.0)
+    assert_near(p_kr.y, -1044492.557474594, 2.0)
+
+    let tf_ak = Transform.from_specs("EPSG:4326", "EPSG:26931")?
+    let p_ak = Transform.transform_2d(tf_ak, -134.4197, 58.3019)?
+    assert_near(p_ak.x, 774519.7793611679, 1e-3)
+    assert_near(p_ak.y, 720322.4830208588, 1e-3)
+    let inv_ak = Transform.from_specs("EPSG:26931", "EPSG:4326")?
+    let b_ak = Transform.transform_2d(inv_ak, p_ak.x, p_ak.y)?
+    assert_near(b_ak.x, -134.4197, 1e-9)
+    assert_near(b_ak.y, 58.3019, 1e-9)
+}
+
+test "conic, cylindrical, azimuthal, satellite, and global projections match terrio" {
+    let tf_eqdc = Transform.from_specs("EPSG:4326", "+proj=eqdc +lat_0=40 +lon_0=-96 +lat_1=20 +lat_2=60 +ellps=GRS80")?
+    let p_eqdc = Transform.transform_2d(tf_eqdc, -100.0, 45.0)?
+    assert_near(p_eqdc.x, -296528.43411399884, 1e-4)
+    assert_near(p_eqdc.y, 561938.4645856142, 1e-4)
+
+    let tf_sinu = Transform.from_specs("EPSG:4326", "+proj=sinu +lon_0=0 +datum=WGS84")?
+    let p_sinu = Transform.transform_2d(tf_sinu, 10.0, 45.0)?
+    assert_near(p_sinu.x, 788468.350939781, 1e-4)
+    assert_near(p_sinu.y, 4984944.377977743, 1e-4)
+
+    let tf_robin = Transform.from_specs("EPSG:4326", "+proj=robin +lon_0=0 +datum=WGS84")?
+    let p_robin = Transform.transform_2d(tf_robin, -73.9857, 40.7484)?
+    assert_near(p_robin.x, -6417060.575458389, 1e-2)
+    assert_near(p_robin.y, 4355826.058864036, 1e-2)
+
+    let tf_moll = Transform.from_specs("EPSG:4326", "+proj=moll +lon_0=0 +datum=WGS84")?
+    let p_moll = Transform.transform_2d(tf_moll, 10.0, 45.0)?
+    assert_near(p_moll.x, 807702.4836241627, 1e-3)
+    assert_near(p_moll.y, 5340244.911544235, 1e-3)
+
+    let tf_geos = Transform.from_specs("EPSG:4326", "+proj=geos +h=35786023 +lon_0=-75 +sweep=x +datum=WGS84")?
+    let p_geos = Transform.transform_2d(tf_geos, -80.0, 30.0)?
+    assert_near(p_geos.x, -468595.7731527729, 1e-4)
+    assert_near(p_geos.y, 3087367.476323175, 1e-4)
+    let inv_geos = Transform.from_specs("+proj=geos +h=35786023 +lon_0=-75 +sweep=x +datum=WGS84", "EPSG:4326")?
+    let b_geos = Transform.transform_2d(inv_geos, p_geos.x, p_geos.y)?
+    assert_near(b_geos.x, -80.0, 1e-9)
+    assert_near(b_geos.y, 30.0, 1e-9)
+
+    let tf_ortho = Transform.from_specs("EPSG:4326", "+proj=ortho +lat_0=40 +lon_0=-96 +datum=WGS84")?
+    let p_ortho = Transform.transform_2d(tf_ortho, -80.0, 35.0)?
+    assert_near(p_ortho.x, 1441701.0240270898, 1e-4)
+    assert_near(p_ortho.y, -423991.94575362286, 1e-4)
+    let inv_ortho = Transform.from_specs("+proj=ortho +lat_0=40 +lon_0=-96 +datum=WGS84", "EPSG:4326")?
+    let b_ortho = Transform.transform_2d(inv_ortho, p_ortho.x, p_ortho.y)?
+    assert_near(b_ortho.x, -80.0, 1e-9)
+    assert_near(b_ortho.y, 35.0, 1e-9)
+
+    let tf_aeqd = Transform.from_specs("EPSG:4326", "+proj=aeqd +lat_0=40 +lon_0=-96 +datum=WGS84")?
+    let p_aeqd = Transform.transform_2d(tf_aeqd, -80.0, 35.0)?
+    assert_near(p_aeqd.x, 1455357.3111814044, 1e-3)
+    assert_near(p_aeqd.y, -428026.9628686217, 1e-3)
+
+    let tf_cass = Transform.from_specs("EPSG:4326", "+proj=cass +lat_0=40 +lon_0=-96 +datum=WGS84")?
+    let p_cass = Transform.transform_2d(tf_cass, -95.0, 41.0)?
+    assert_near(p_cass.x, 84133.34648390292, 1e-4)
+    assert_near(p_cass.y, 111525.9809472657, 1e-4)
+
+    let tf_poly = Transform.from_specs("EPSG:4326", "+proj=poly +lat_0=40 +lon_0=-96 +datum=WGS84")?
+    let p_poly = Transform.transform_2d(tf_poly, -95.0, 41.0)?
+    assert_near(p_poly.x, 84133.34661198995, 1e-4)
+    assert_near(p_poly.y, 111525.94596347678, 1e-4)
+
+    let tf_eqc = Transform.from_specs("EPSG:4326", "+proj=eqc +lat_ts=30 +lat_0=0 +lon_0=0 +datum=WGS84")?
+    let p_eqc = Transform.transform_2d(tf_eqc, 10.0, 45.0)?
+    assert_near(p_eqc.x, 964862.802508965, 1e-4)
+    assert_near(p_eqc.y, 4984944.377977743, 1e-4)
+
+    let tf_bonne = Transform.from_specs("EPSG:4326", "+proj=bonne +lat_1=45 +lon_0=0 +datum=WGS84")?
+    let p_bonne = Transform.transform_2d(tf_bonne, 10.0, 40.0)?
+    assert_near(p_bonne.x, 851788.0216971748, 1e-4)
+    assert_near(p_bonne.y, -502976.8373670196, 1e-4)
+
+    let tf_eck4 = Transform.from_specs("EPSG:4326", "+proj=eck4 +lon_0=0 +datum=WGS84")?
+    let p_eck4 = Transform.transform_2d(tf_eck4, 10.0, 45.0)?
+    assert_near(p_eck4.x, 824527.7302774456, 1e-3)
+    assert_near(p_eck4.y, 5555710.741414911, 1e-3)
+
+    let tf_ne = Transform.from_specs("EPSG:4326", "+proj=natearth +lon_0=0 +datum=WGS84")?
+    let p_ne = Transform.transform_2d(tf_ne, 10.0, 45.0)?
+    assert_near(p_ne.x, 873091.6776873783, 1e-3)
+    assert_near(p_ne.y, 5058190.441604144, 1e-3)
+
+    let tf_mill = Transform.from_specs("EPSG:4326", "+proj=mill +lon_0=0 +datum=WGS84")?
+    let p_mill = Transform.transform_2d(tf_mill, 10.0, 45.0)?
+    assert_near(p_mill.x, 1111950.5197809099, 1e-3)
+    assert_near(p_mill.y, 5369767.387485291, 1e-3)
+}
+
+test "transform_bounds includes enclosed South Pole and handles regular boxes" {
+    let tf_pole = Transform.from_specs("EPSG:3031", "EPSG:4326")?
+    let pb = Transform.transform_bounds(tf_pole, terrio_crs.proj.Bounds2 {
+        min_x: -1_000_000.0
+        min_y: -1_000_000.0
+        max_x: 1_000_000.0
+        max_y: 1_000_000.0
+    })?
+    assert_near(pb.min_x, -180.0, 1e-9)
+    assert_near(pb.max_x, 180.0, 1e-9)
+    assert_near(pb.min_y, -90.0, 1e-9)
+    assert pb.max_y > -80.0 && pb.max_y < -75.0
+
+    let tf_merc = Transform.from_specs("EPSG:4326", "EPSG:3857")?
+    let mb = Transform.transform_bounds(tf_merc, terrio_crs.proj.Bounds2 {
+        min_x: -10.0
+        min_y: 40.0
+        max_x: 10.0
+        max_y: 50.0
+    })?
+    assert mb.min_x < -1_110_000.0 && mb.max_x > 1_110_000.0
+    assert mb.min_y > 4_860_000.0 && mb.max_y > 6_440_000.0
+}
+
+test "Crs.equivalent and authority axis order options" {
+    let a = Crs.from_epsg(32610)?
+    let b = Crs.from_proj("+proj=utm +zone=10 +datum=WGS84 +units=m")?
+    let c = Crs.from_epsg(32611)?
+    assert Crs.equivalent(a, b)
+    assert !Crs.equivalent(a, c)
+
+    let wgs = Crs.from_epsg(4326)?
+    let merc = Crs.from_epsg(3857)?
+    assert Crs.has_north_east_axis_order(wgs)
+    assert !Crs.has_north_east_axis_order(merc)
+    let tf_auth = Transform.with_options(wgs, merc, TransformOptions { always_xy: false })
+    // With always_xy=false, EPSG:4326 takes (lat, lon)
+    let p = Transform.transform_2d(tf_auth, 37.7749, -122.4194)?
+    assert_near(p.x, -13627665.271218073, 1e-6)
+    assert_near(p.y, 4547675.354340558, 1e-6)
+}

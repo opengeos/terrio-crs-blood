@@ -65,3 +65,33 @@ pub fn transform_spec(
     }
     0
 }
+
+/// Transform a 2D bounding box `(min_x, min_y, max_x, max_y)` between two built-in EPSG codes.
+/// Writes `[min_x, min_y, max_x, max_y]` into `out` (requires `out.len() >= 4`).
+@export("terrio_crs_transform_bounds")
+pub fn transform_bounds(
+    src_epsg: u32,
+    dst_epsg: u32,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    mut out: [f64],
+) -> i32 {
+    if out.len() < 4 {
+        return -1
+    }
+    let res = try {
+        let src = terrio_crs.Crs.from_epsg(src_epsg)?
+        let dst = terrio_crs.Crs.from_epsg(dst_epsg)?
+        let tf = terrio_crs.Transform.new(src, dst)
+        terrio_crs.Transform.transform_bounds(tf, terrio_crs.proj.Bounds2 { min_x, min_y, max_x, max_y })?
+    } catch {
+        terrio_crs.proj.CrsError { .. } => return -2
+    }
+    out[0] = res.min_x
+    out[1] = res.min_y
+    out[2] = res.max_x
+    out[3] = res.max_y
+    0
+}

@@ -22,6 +22,15 @@ pub struct Point3 {
     pub z: f64
 }
 
+/// 2D axis-aligned bounding box `(min_x, min_y, max_x, max_y)`.
+@derive(Copy)
+pub struct Bounds2 {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+}
+
 /// Error returned when parsing a CRS definition or transforming out-of-domain coordinates.
 @derive(Show)
 pub struct CrsError {
@@ -782,6 +791,59 @@ pub enum Projection {
     Lcc(Lcc)
     Aea(Aea)
     Stere(Stere)
+    Eqdc(Eqdc)
+    Laea(Laea)
+    Sterea(Sterea)
+    Somerc(Somerc)
+    Cass(Cass)
+    Poly(Poly)
+    Eqc(Eqc)
+    Sinu(Sinu)
+    Bonne(Bonne)
+    Mill(Mill)
+    Cea(Cea)
+    EqEarth(EqEarth)
+    Omerc(Omerc)
+    Krovak(Krovak)
+    Aeqd(Aeqd)
+    Ortho(Ortho)
+    Geos(Geos)
+    Robin
+    Eck4(Eck4)
+    Natearth
+    Moll(Moll)
+}
+
+pub fn Projection.method_name(p: Projection) -> str {
+    match p {
+        .LongLat => "longlat"
+        .Merc(_) => "merc"
+        .Tmerc(_) => "tmerc"
+        .Lcc(_) => "lcc"
+        .Aea(_) => "aea"
+        .Stere(_) => "stere"
+        .Eqdc(_) => "eqdc"
+        .Laea(_) => "laea"
+        .Sterea(_) => "sterea"
+        .Somerc(_) => "somerc"
+        .Cass(_) => "cass"
+        .Poly(_) => "poly"
+        .Eqc(_) => "eqc"
+        .Sinu(_) => "sinu"
+        .Bonne(_) => "bonne"
+        .Mill(_) => "mill"
+        .Cea(_) => "cea"
+        .EqEarth(_) => "eqearth"
+        .Omerc(_) => "omerc"
+        .Krovak(k) => if k.modified { "mod_krovak" } else { "krovak" }
+        .Aeqd(_) => "aeqd"
+        .Ortho(_) => "ortho"
+        .Geos(_) => "geos"
+        .Robin => "robin"
+        .Eck4(_) => "eck4"
+        .Natearth => "natearth"
+        .Moll(_) => "moll"
+    }
 }
 
 pub fn Projection.fwd(p: Projection, lam: f64, phi: f64) -> Option<Point2> {
@@ -792,6 +854,27 @@ pub fn Projection.fwd(p: Projection, lam: f64, phi: f64) -> Option<Point2> {
         .Lcc(l) => Lcc.fwd(l, lam, phi)
         .Aea(a) => Aea.fwd(a, lam, phi)
         .Stere(s) => Stere.fwd(s, lam, phi)
+        .Eqdc(e) => Eqdc.fwd(e, lam, phi)
+        .Laea(l) => Laea.fwd(l, lam, phi)
+        .Sterea(s) => Sterea.fwd(s, lam, phi)
+        .Somerc(s) => Somerc.fwd(s, lam, phi)
+        .Cass(c) => Cass.fwd(c, lam, phi)
+        .Poly(po) => Poly.fwd(po, lam, phi)
+        .Eqc(e) => Eqc.fwd(e, lam, phi)
+        .Sinu(si) => Sinu.fwd(si, lam, phi)
+        .Bonne(b) => Bonne.fwd(b, lam, phi)
+        .Mill(m) => Mill.fwd(m, lam, phi)
+        .Cea(c) => Cea.fwd(c, lam, phi)
+        .EqEarth(eq) => EqEarth.fwd(eq, lam, phi)
+        .Omerc(om) => Omerc.fwd(om, lam, phi)
+        .Krovak(kr) => Krovak.fwd(kr, lam, phi)
+        .Aeqd(ae) => Aeqd.fwd(ae, lam, phi)
+        .Ortho(o) => Ortho.fwd(o, lam, phi)
+        .Geos(g) => Geos.fwd(g, lam, phi)
+        .Robin => robin_fwd(lam, phi)
+        .Eck4(e) => Eck4.fwd(e, lam, phi)
+        .Natearth => natearth_fwd(lam, phi)
+        .Moll(m) => Moll.fwd(m, lam, phi)
     }
 }
 
@@ -803,5 +886,26 @@ pub fn Projection.inv(p: Projection, x: f64, y: f64) -> Option<Point2> {
         .Lcc(l) => Lcc.inv(l, x, y)
         .Aea(a) => Aea.inv(a, x, y)
         .Stere(s) => Stere.inv(s, x, y)
+        .Eqdc(e) => Eqdc.inv(e, x, y)
+        .Laea(l) => Laea.inv(l, x, y)
+        .Sterea(s) => Sterea.inv(s, x, y)
+        .Somerc(s) => Somerc.inv(s, x, y)
+        .Cass(c) => Cass.inv(c, x, y)
+        .Poly(po) => Poly.inv(po, x, y)
+        .Eqc(e) => Eqc.inv(e, x, y)
+        .Sinu(si) => Sinu.inv(si, x, y)
+        .Bonne(b) => Bonne.inv(b, x, y)
+        .Mill(m) => Mill.inv(m, x, y)
+        .Cea(c) => Cea.inv(c, x, y)
+        .EqEarth(eq) => EqEarth.inv(eq, x, y)
+        .Omerc(om) => Omerc.inv(om, x, y)
+        .Krovak(kr) => Krovak.inv(kr, x, y)
+        .Aeqd(ae) => Aeqd.inv(ae, x, y)
+        .Ortho(o) => Ortho.inv(o, x, y)
+        .Geos(g) => Geos.inv(g, x, y)
+        .Robin => robin_inv(x, y)
+        .Eck4(e) => Eck4.inv(e, x, y)
+        .Natearth => natearth_inv(x, y)
+        .Moll(m) => Moll.inv(m, x, y)
     }
 }
