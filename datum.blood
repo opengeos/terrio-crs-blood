@@ -149,12 +149,14 @@ priv fn build_rotation(
 
 /// Build a Helmert transform from PROJ `+towgs84=dx,dy,dz,rx,ry,rz,ds` (position vector, approximate).
 pub fn Helmert.from_towgs84(dx: f64, dy: f64, dz: f64, rx: f64, ry: f64, rz: f64, ds_ppm: f64) -> Helmert {
-    Helmert {
-        t: Vec3 { x: dx, y: dy, z: dz }
-        r: build_rotation(rx, ry, rz, .PositionVector, .Approximate)
-        scale: 1.0 + ds_ppm * 1e-6
-        pivot: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
-    }
+    Helmert.from_params(
+        Vec3 { x: dx, y: dy, z: dz },
+        Vec3 { x: rx, y: ry, z: rz },
+        ds_ppm,
+        .PositionVector,
+        .Approximate,
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    )
 }
 
 /// Build a general Helmert transform with explicit convention, rotation mode, and pivot.

@@ -526,6 +526,7 @@ pub fn Crs.from_proj(spec: str) -> Crs fails { terrio_crs.proj.CrsError } {
                 modified: proj_name == "mod_krovak"
             }
             let kr = terrio_crs.proj.Krovak.new(cfg)?
+            // PROJ applies +x_0/+y_0 in the southing/westing frame before the non-+czech sign flip.
             mk_projected(spec, ell, move .Krovak(kr), kr_lam0, x0 * sign, y0 * sign, to_meter, pm_rad, move ops, axis_spec)
         }
         "aeqd" => {
@@ -790,9 +791,6 @@ pub fn Crs.equivalent(a: Crs, b: Crs) -> bool {
     if a.is_geographic || a.is_geocentric {
         return true
     }
-    if terrio_crs.proj.Projection.method_name(a.proj) != terrio_crs.proj.Projection.method_name(b.proj) {
-        return false
-    }
     if !approx(a.lam0, b.lam0, 1e-11)
         || !approx(a.x0, b.x0, 1e-6)
         || !approx(a.y0, b.y0, 1e-6)
@@ -800,24 +798,7 @@ pub fn Crs.equivalent(a: Crs, b: Crs) -> bool {
     {
         return false
     }
-    let p1a = terrio_crs.proj.Projection.fwd(a.proj, 0.01, 0.5)
-    let p1b = terrio_crs.proj.Projection.fwd(b.proj, 0.01, 0.5)
-    match (p1a, p1b) {
-        (.Some(qa), .Some(qb)) => {
-            if !approx(qa.x, qb.x, 1e-9) || !approx(qa.y, qb.y, 1e-9) {
-                return false
-            }
-        }
-        (.None, .None) => ()
-        _ => return false
-    }
-    let p2a = terrio_crs.proj.Projection.fwd(a.proj, -0.02, -0.4)
-    let p2b = terrio_crs.proj.Projection.fwd(b.proj, -0.02, -0.4)
-    match (p2a, p2b) {
-        (.Some(qa), .Some(qb)) => approx(qa.x, qb.x, 1e-9) && approx(qa.y, qb.y, 1e-9)
-        (.None, .None) => true
-        _ => false
-    }
+    terrio_crs.proj.Projection.eq_approx(a.proj, b.proj)
 }
 
 /// Create a coordinate transformation from `src` to `dst` (GIS `(x/lon, y/lat)` order).
@@ -1034,11 +1015,14 @@ pub fn Transform.transform_batch(tf: Transform, pts: [terrio_crs.proj.Point2]) -
 }
 
 /// Transform a 2D bounding box with 21 interior points per edge (matching GDAL / `terrio-crs`).
+/// Edge sample points outside the target projection domain are skipped; returns `CrsError` only if all samples fail.
 pub fn Transform.transform_bounds(tf: Transform, b: terrio_crs.proj.Bounds2) -> terrio_crs.proj.Bounds2 fails { terrio_crs.proj.CrsError } {
     Transform.transform_bounds_densified(tf, b, 21)?
 }
 
 /// Transform a 2D bounding box with `densify` interior points per edge.
+/// Edge sample points that fail to transform or produce non-finite coordinates are skipped
+/// (matching GDAL / `terrio-crs`), failing only when no sampled point succeeds.
 /// Detects antimeridian crossings and enclosed poles when targeting a geographic CRS.
 pub fn Transform.transform_bounds_densified(
     tf: Transform,
@@ -1053,8 +1037,12 @@ pub fn Transform.transform_bounds_densified(
     let min_y = std.f64.INFINITY
     let max_x = std.f64.NEG_INFINITY
     let max_y = std.f64.NEG_INFINITY
+    let src_swap = !tf.always_xy && tf.src.north_east_axes && !tf.src.axis_swap_xy
     let dst_swap = !tf.always_xy && tf.dst.north_east_axes && !tf.dst.axis_swap_xy
-    let check_antimeridian = tf.dst.is_geographic && !Crs.equivalent(tf.src, tf.dst)
+    let src_lon_min = if src_swap { b.min_y } else { b.min_x }
+    let src_lon_max = if src_swap { b.max_y } else { b.max_x }
+    let src_lon_wraps = tf.src.is_geographic && (src_lon_min < -180.0 || src_lon_max > 180.0)
+    let check_antimeridian = tf.dst.is_geographic && (!Crs.equivalent(tf.src, tf.dst) || src_lon_wraps)
     let crossed = false
     let prev_lon: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
     let has_prev: [bool; 4] = [false, false, false, false]
