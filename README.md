@@ -4,27 +4,27 @@ A pure-[Blood](https://github.com/anomalyco/blood) (`v0.0.28`) port of [terrio-c
 
 ## What is ported
 
-- **Ellipsoids, units, and prime meridians** (`math.blood`): all 46 PROJ named ellipsoids (`WGS84`, `GRS80`, `airy`, `bessel`, `clrk66`, `intl`, `krass`, `sphere`, etc.), linear units (`m`, `km`, `ft`, `us-ft`, etc.), angular units (`+to_deg`), prime meridians, meridional distance (`Mlfn`), authalic latitude series (`authset`/`authlat_inverse`), and projection helpers.
-- **Geocentric, Helmert & shift-grid datum pipelines** (`datum.blood`, `grid.blood`):
+- **Ellipsoids, units, and prime meridians** (`src/math.blood`): all 46 PROJ named ellipsoids (`WGS84`, `GRS80`, `airy`, `bessel`, `clrk66`, `intl`, `krass`, `sphere`, etc.), linear units (`m`, `km`, `ft`, `us-ft`, etc.), angular units (`+to_deg`), prime meridians, meridional distance (`Mlfn`), authalic latitude series (`authset`/`authlat_inverse`), and projection helpers.
+- **Geocentric, Helmert & shift-grid datum pipelines** (`src/datum.blood`, `src/grid.blood`):
   - Geodetic <-> geocentric conversions via Bowring's formula (`to_cart`/`from_cart`)
   - 3-, 7-, and 15-parameter time-dependent Helmert transforms (Position Vector & Coordinate Frame, Approximate & Exact rotations, Molodensky-Badekas pivot)
   - Geographic offset (`geogoffset`), vertical offset with slope (`vertoffset`), and axis-flip steps
   - Pure-Blood NTv2 (`.gsb`) and classic GeoTIFF (`.tif`, uncompressed and DEFLATE via `std.compress.deflate`) shift-grid readers with bilinear interpolation, fixed-point iterative inverse, and `std.sys.Fs`-backed grid loading (testable via `std.sys.MemFs`)
-- **Map projections (41 `+proj=` methods)** (`proj.blood`, `proj_more.blood`, `proj_extra.blood`):
+- **Map projections (41 `+proj=` methods)** (`src/proj.blood`, `src/proj_more.blood`, `src/proj_extra.blood`):
   - Geographic & geocentric: `longlat`, `geocent`
   - Cylindrical & pseudocylindrical: `merc`, `tmerc`/`utm`, `tmerczoned`, `gstmerc`, `cass`, `eqc`, `cea`, `mill`, `gall`, `sinu`, `eqearth`, `robin`, `eck4`, `natearth`, `moll`, `wag4`, `wag5`, `vandg`, `wintri`, `wink1`, `wink2`
   - Conic: `lcc` (1SP & 2SP), `aea`, `eqdc`, `bonne`, `poly`, `krovak`, `mod_krovak`
   - Azimuthal & oblique: `stere`, `sterea`, `laea`, `aeqd` (with Vincenty geodesics), `ortho`, `gnom`, `geos`, `omerc`, `somerc`, `ob_tran` (rotated pole & rotated projections)
-- **Embedded CRS catalogs (13,922 CRSs)** (`epsg.blood`, `epsg_data.blood`, `extra_catalog.blood`, `extra_catalog_data.blood`):
+- **Embedded CRS catalogs (13,922 CRSs)** (`src/epsg.blood`, `src/epsg_data.blood`, `src/extra_catalog.blood`, `src/extra_catalog_data.blood`):
   - **EPSG**: 8,545 CRSs, 5,518 datum transformations, 585 compound CRSs, 309 vertical CRSs
   - **ESRI**: 2,591 CRSs (`ESRI:<code>`, e.g. `ESRI:102003`, `ESRI:54030`) and 757 datum ops
   - **IAU 2015**: 2,201 planetary CRSs (`IAU:<code>` / `IAU_2015:<code>`, e.g. `IAU:49900` Mars, `IAU:30100` Moon)
   - Compressed with zstd and decompressed on demand via Blood's `std.compress.zstd`
-- **Formats & CRS identification** (`wkt.blood`, `projjson.blood`, `geokeys.blood`, `crs.blood`):
+- **Formats & CRS identification** (`src/wkt.blood`, `src/projjson.blood`, `src/geokeys.blood`, `src/crs.blood`):
   - Parse and export PROJ4 strings, OGC WKT1, ISO 19162:2019 WKT2 (including `BOUNDCRS` and `COMPOUNDCRS`), PROJJSON v0.7, and GeoTIFF GeoKeys (`34735`/`34736`/`34737`)
   - Densified bounding-box transformation (`transform_bounds`) with antimeridian and enclosed-pole detection
   - Semantic CRS equality (`Crs.equivalent`), authority axis-order options (`always_xy`), ballpark control (`allow_ballpark`), 4D epoch transforms (`transform_4d`), and untagged CRS identification (`Crs.identify_epsg`)
-- **CLI** (`main.blood`): mirrors `terrio crs <SRC> --to <DST> <X> <Y> [Z]`, with `--epoch`, `--grid-dir`, `--bounds`, `--authority-order`, `--info`, `--identify`, `--to-wkt1`, `--to-wkt2`, `--to-projjson`, `--to-proj`, `--to-geokeys`, `--catalog-stats`, `--list`, and stdin batch mode.
+- **CLI** (`src/main.blood`): mirrors `terrio crs <SRC> --to <DST> <X> <Y> [Z]`, with `--epoch`, `--grid-dir`, `--bounds`, `--authority-order`, `--info`, `--identify`, `--to-wkt1`, `--to-wkt2`, `--to-projjson`, `--to-proj`, `--to-geokeys`, `--catalog-stats`, `--list`, and stdin batch mode.
 - **Browser WebAssembly (`wasm/` + `web/`):** zero-import `wasm32-unknown-unknown --emit cdylib` module (`~1.0 MiB` raw / `~558 KiB` gzipped with all catalogs embedded) with an ES module wrapper (`web/terrio_crs.js`) and interactive demo page (`web/index.html`).
 
 ## Quick start
@@ -92,7 +92,7 @@ Note on fairness: `terrio-crs` uses dynamic dispatch (`Box<dyn Proj>`) and glibc
 
 ## Accuracy vs `terrio`
 
-All unit and property tests in `terrio_crs_tests.blood` are cross-verified against `terrio` (`v0.16.1`, GDAL/PROJ-aligned):
+All unit and property tests in `src/terrio_crs_tests.blood` are cross-verified against `terrio` (`v0.16.1`, GDAL/PROJ-aligned):
 - All 41 `+proj=` methods, EPSG / ESRI / IAU 2015 lookups, WKT1 / WKT2 / PROJJSON / GeoKeys round-trips, and NTv2 + DEFLATE GeoTIFF shift grids pass `blood check`, `blood lint` (0 findings), and `blood test`.
 - Property-based tests (`blood test --seeds 0:16`) verify round-trip accuracy across random points inside UTM, Lambert-93, Conus Albers, and 3D OSGB36 Helmert transforms.
 
