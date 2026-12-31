@@ -31,7 +31,7 @@ Pass `--grid-dir <DIR>` to load all `.gsb` and `.tif` grids in a directory and p
 blood run terrio_crs.main -- --grid-dir /path/to/proj-grids EPSG:27700 --to EPSG:4326 530000 180000
 ```
 
-`--grid-dir` works with single points, stdin batch streaming, and `--bounds`.
+`--grid-dir` works with single points, stdin batch mode, and `--bounds`.
 
 ## Testing with `std.sys.MemFs`
 

@@ -25,7 +25,7 @@ terrio-crs-blood/
 │   ├── crs.blood                 # Crs, Transform, TransformOptions, datum routing, bounds, equality, identify_epsg
 │   ├── main.blood                # CLI entry point (terrio_crs.main)
 │   ├── bench.blood               # 1M-point throughput benchmark (terrio_crs.bench.main)
-│   └── terrio_crs_tests.blood    # 43 unit & property tests cross-verified against terrio v0.16.1
+│   └── terrio_crs_tests.blood    # 42 unit & property tests cross-verified against terrio v0.16.1 (+1 in wasm/wasm.blood)
 ├── wasm/
 │   ├── package.blood             # Zero-import wasm32-unknown-unknown cdylib manifest
 │   └── wasm.blood                # C ABI exports (transform_epsg, transform_spec, transform_bounds, transform_4d)

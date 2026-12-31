@@ -47,7 +47,7 @@ terrio-crs --authority-order EPSG:4326 --to EPSG:3857 37.7749 -122.4194
 # Bounding box enclosing the South Pole
 terrio-crs EPSG:3031 --to EPSG:4326 --bounds -1000000 -1000000 1000000 1000000
 
-# Stream coordinates from stdin
+# Read coordinates from stdin (up to 16 MiB)
 printf "0 0\n-122.4194 37.7749 12.5\n" | terrio-crs EPSG:4326 --to EPSG:3857
 
 # Export Lambert-93 as WKT2:2019

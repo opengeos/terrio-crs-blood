@@ -6,7 +6,7 @@ All projection math is implemented in pure Blood across [src/proj.blood](https:/
 
 | Category | Methods |
 |---|---|
-| **Geographic & Geocentric** | `longlat`, `latlong`, `geocent` |
+| **Geographic & Geocentric** | `longlat` (alias `latlong`), `geocent` |
 | **Cylindrical** | `merc`, `tmerc`, `utm`, `tmerczoned` (EPSG 9824), `gstmerc`, `cass`, `eqc`, `cea`, `mill`, `gall` |
 | **Pseudocylindrical & Global** | `sinu`, `eqearth`, `robin`, `eck4`, `natearth`, `moll`, `wag4`, `wag5`, `vandg`, `wintri`, `wink1`, `wink2` |
 | **Conic** | `lcc` (1SP & 2SP), `aea`, `eqdc`, `bonne`, `poly`, `krovak`, `mod_krovak` |

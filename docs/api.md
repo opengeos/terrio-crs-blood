@@ -25,6 +25,7 @@ Package {
 ```blood
 let wgs84 = terrio_crs.Crs.from_epsg(4326)?
 let web_merc = terrio_crs.Crs.parse("EPSG:3857")?
+let tf_wgs_merc = terrio_crs.Transform.new(wgs84, web_merc)
 let esri_robinson = terrio_crs.Crs.parse("ESRI:54030")?
 let mars = terrio_crs.Crs.parse("IAU:49900")?
 let custom = terrio_crs.Crs.from_proj("+proj=lcc +lat_1=33 +lat_2=45 +lat_0=39 +lon_0=-96 +ellps=GRS80 +units=us-ft")?

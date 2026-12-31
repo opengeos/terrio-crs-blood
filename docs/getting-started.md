@@ -20,7 +20,7 @@ blood run terrio_crs.main -- EPSG:7415 --to EPSG:4326 122096.81 486744.86 12.5
 
 ## Batch Stdin Mode
 
-Omit the coordinates to stream whitespace-separated `x y` or `x y z` lines (blank lines and `#` comments are skipped):
+Omit the coordinates to read whitespace-separated `x y` or `x y z` lines from stdin (up to 16 MiB; blank lines and `#` comments are skipped):
 
 ```sh
 printf "# sample points\n0 0\n-122.4194 37.7749 15.0\n" \

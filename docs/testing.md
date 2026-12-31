@@ -1,6 +1,6 @@
 # Accuracy & Testing
 
-All 43 unit and property tests in [src/terrio_crs_tests.blood](https://github.com/opengeos/terrio-crs-blood/blob/main/src/terrio_crs_tests.blood) are cross-verified against [terrio](https://github.com/opengeos/terrio) (`v0.16.1`, GDAL/PROJ-aligned).
+All 43 workspace unit and property tests (42 in [src/terrio_crs_tests.blood](https://github.com/opengeos/terrio-crs-blood/blob/main/src/terrio_crs_tests.blood) and 1 in [wasm/wasm.blood](https://github.com/opengeos/terrio-crs-blood/blob/main/wasm/wasm.blood)) are cross-verified against [terrio](https://github.com/opengeos/terrio) (`v0.16.1`, GDAL/PROJ-aligned).
 
 ## Running the Test Suite
 
