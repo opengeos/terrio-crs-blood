@@ -2,6 +2,8 @@
 
 A pure-[Blood](https://github.com/anomalyco/blood) (`v0.0.28`) port of [terrio-crs](https://github.com/opengeos/terrio/tree/main/crates/terrio-crs), covering the full CRS engine across four feature tiers: 41 `+proj=` methods, 13,922 embedded EPSG / ESRI / IAU 2015 CRSs, multi-step datum routing, WKT1 / WKT2:2019 / PROJJSON / GeoTIFF GeoKeys, NTv2 and DEFLATE GeoTIFF shift grids, CRS identification, CLI, and zero-import browser WebAssembly.
 
+Documentation: **[https://opengeos.github.io/terrio-crs-blood/](https://opengeos.github.io/terrio-crs-blood/)**
+
 ## What is ported
 
 - **Ellipsoids, units, and prime meridians** (`src/math.blood`): all 46 PROJ named ellipsoids (`WGS84`, `GRS80`, `airy`, `bessel`, `clrk66`, `intl`, `krass`, `sphere`, etc.), linear units (`m`, `km`, `ft`, `us-ft`, etc.), angular units (`+to_deg`), prime meridians, meridional distance (`Mlfn`), authalic latitude series (`authset`/`authlat_inverse`), and projection helpers.

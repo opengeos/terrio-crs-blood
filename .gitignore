@@ -12,3 +12,8 @@
 web/*.wasm
 terrio-crs
 *.wasm
+
+# Documentation build outputs
+site/
+.cache/
+.venv/
