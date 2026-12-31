@@ -1,0 +1,29 @@
+ci:
+  skip: [blood-check, blood-lint]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-toml
+      - id: check-yaml
+      - id: check-json
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=1024"]
+  - repo: local
+    hooks:
+      - id: blood-check
+        name: blood check
+        entry: blood check
+        language: system
+        files: \.blood$
+        pass_filenames: false
+      - id: blood-lint
+        name: blood lint
+        entry: blood lint
+        language: system
+        files: \.blood$
+        pass_filenames: false
