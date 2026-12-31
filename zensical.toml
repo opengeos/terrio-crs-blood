@@ -2,7 +2,7 @@
 site_name = "terrio-crs-blood"
 site_description = "Pure-Blood coordinate reference system (CRS) engine ported from terrio-crs: 41 map projections, 13,922 embedded EPSG/ESRI/IAU CRSs, WKT/PROJJSON/GeoKeys, NTv2/GeoTIFF shift grids, CLI, and zero-import WebAssembly"
 site_author = "opengeos"
-site_url = "https://opengeos.github.io/terrio-crs-blood/"
+site_url = "https://crs-blood.terrio.dev"
 repo_url = "https://github.com/opengeos/terrio-crs-blood"
 repo_name = "opengeos/terrio-crs-blood"
 copyright = "terrio-crs-blood is released under the MIT License. Algorithms and catalog data are adapted from terrio-crs, PROJ, EPSG, Esri, and IAU; see <a href=\"https://github.com/opengeos/terrio-crs-blood/blob/main/NOTICE\">NOTICE</a>."

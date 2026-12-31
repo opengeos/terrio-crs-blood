@@ -2,7 +2,7 @@
 
 A pure-[Blood](https://github.com/anomalyco/blood) (`v0.0.28`) port of [terrio-crs](https://github.com/opengeos/terrio/tree/main/crates/terrio-crs), covering the full CRS engine across four feature tiers: 41 `+proj=` methods, 13,922 embedded EPSG / ESRI / IAU 2015 CRSs, multi-step datum routing, WKT1 / WKT2:2019 / PROJJSON / GeoTIFF GeoKeys, NTv2 and DEFLATE GeoTIFF shift grids, CRS identification, CLI, and zero-import browser WebAssembly.
 
-Documentation: **[https://opengeos.github.io/terrio-crs-blood/](https://opengeos.github.io/terrio-crs-blood/)**
+Documentation: **[https://crs-blood.terrio.dev](https://crs-blood.terrio.dev)**
 
 ## What is ported
 
