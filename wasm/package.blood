@@ -2,7 +2,7 @@ Package {
     name: "terrio_crs_wasm"
     version: "0.1.0"
     deps: [
-        Dep { name: "terrio_crs", source: .Path { path: ".." } }
+        Dep { name: "terrio_crs", source: .Path { path: ".." }, caps: [.Env, .Fs, .Stdio] }
     ]
     ffi: Ffi {
         symbols: ["terrio_crs_*"]
