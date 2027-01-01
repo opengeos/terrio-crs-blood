@@ -963,6 +963,10 @@ priv fn crs_from_record(
 
 /// Build any of the 8,545+ EPSG CRSs (and 585 compound CRSs) from a preloaded `EpsgCatalog`.
 pub fn Crs.from_epsg_with_catalog(cat: terrio_crs.epsg.EpsgCatalog, code: u32) -> Crs fails { terrio_crs.proj.CrsError } {
+    // Legacy Google Mercator code, absent from the EPSG dataset; resolves to (and reports) EPSG:3857.
+    if code == 900913 {
+        return Crs.from_epsg_with_catalog(cat, 3857)?
+    }
     if terrio_crs.epsg.EpsgCatalog.lookup_crs(cat, code) is .Some(rec) {
         let ops = terrio_crs.epsg.EpsgCatalog.resolve_ops(cat, rec.op_ids)?
         let grid_ops = terrio_crs.epsg.EpsgCatalog.resolve_ops(cat, rec.grid_ids)?
@@ -983,74 +987,410 @@ pub fn Crs.from_epsg_with_catalog(cat: terrio_crs.epsg.EpsgCatalog, code: u32) -
     fail terrio_crs.proj.CrsError { message: "EPSG:$code not found in embedded EPSG catalog" }
 }
 
+/// Identity datum operation matching the catalog's zero-step WGS 84 entries.
+priv fn fast_wgs84_op() -> terrio_crs.datum.DatumOp {
+    terrio_crs.datum.DatumOp {
+        name: ""
+        bounds: [-180.0, -90.0, 180.0, 90.0]
+        accuracy: -1.0
+        offshore: false
+        ballpark: false
+        keeps_height: false
+        has_grid: false
+        steps: []
+    }
+}
+
+/// Ballpark fallback op appended to ETRS89 catalog entries.
+priv fn fast_ballpark_op() -> terrio_crs.datum.DatumOp {
+    terrio_crs.datum.DatumOp {
+        name: ""
+        bounds: [-180.0, -90.0, 180.0, 90.0]
+        accuracy: -1.0
+        offshore: false
+        ballpark: true
+        keeps_height: false
+        has_grid: false
+        steps: []
+    }
+}
+
+/// The catalog's `ETRS89 to WGS 84 (1)` operation.
+priv fn fast_etrs89_op() -> terrio_crs.datum.DatumOp {
+    terrio_crs.datum.DatumOp {
+        name: "ETRS89 to WGS 84 (1)"
+        bounds: [-16.1, 33.26, 38.0, 84.73]
+        accuracy: 1.0
+        offshore: false
+        ballpark: false
+        keeps_height: false
+        has_grid: false
+        steps: []
+    }
+}
+
+/// Area of use of WGS 84 UTM zone `zone` (1..=60), north or south, matching the catalog.
+priv fn fast_utm_area(zone: u32, south: bool) -> Option<[f64; 4]> {
+    let w = -180.0 + (zone - 1u32).to_f64() * 6.0
+    let e = -180.0 + zone.to_f64() * 6.0
+    if south {
+        .Some([w, -80.0, e, 0.0])
+    } else if zone == 29u32 {
+        // EPSG defines zone 29N with a slightly expanded western/northern extent in the catalog.
+        .Some([-12.01, 0.0, -6.0, 84.01])
+    } else {
+        .Some([w, 0.0, e, 84.0])
+    }
+}
+
+/// Area of use of ETRS89 UTM zones 28N..37N (zone 38N resolves through the catalog).
+priv fn fast_etrs89_utm_area(zone: u32) -> Option<[f64; 4]> {
+    match zone {
+        28u32 => .Some([-16.1, 34.93, -11.99, 72.44])
+        29u32 => .Some([-12.0, 34.91, -6.0, 74.13])
+        30u32 => .Some([-6.0, 35.26, 0.01, 80.49])
+        31u32 => .Some([0.0, 37.0, 6.01, 82.45])
+        32u32 => .Some([6.0, 36.53, 12.01, 84.01])
+        33u32 => .Some([12.0, 34.79, 18.01, 84.01])
+        34u32 => .Some([18.0, 34.76, 24.01, 84.01])
+        35u32 => .Some([24.0, 41.24, 30.01, 84.01])
+        36u32 => .Some([30.0, 42.56, 36.01, 84.01])
+        37u32 => .Some([36.0, 72.99, 38.0, 79.07])
+        _ => .None
+    }
+}
+
+/// Build one OSGB36 Helmert operation matching the catalog's 3-step Cart-Helmert-Cart pipeline.
+priv fn fast_osgb36_op(
+    ell: terrio_crs.math.Ell,
+    name: str,
+    bounds: [f64; 4],
+    accuracy: f64,
+    towgs84: [f64; 7],
+) -> terrio_crs.datum.DatumOp {
+    let h = terrio_crs.datum.Helmert.from_towgs84(
+        towgs84[0], towgs84[1], towgs84[2], towgs84[3], towgs84[4], towgs84[5], towgs84[6],
+    )
+    terrio_crs.datum.DatumOp {
+        name: name.clone()
+        bounds
+        accuracy
+        keeps_height: true
+        ..terrio_crs.datum.DatumOp.from_towgs84(ell, h)
+    }
+}
+
+/// Catalog-exact OSGB36 / British National Grid (EPSG:27700) fast path, including its grid op.
+priv fn fast_osgb36_bng() -> Option<Crs> fails { terrio_crs.proj.CrsError } {
+    let c = Crs.from_proj("+proj=tmerc +lat_0=49 +lon_0=-2 +k=0.9996012717 +x_0=400000 +y_0=-100000 +ellps=airy +units=m")?
+    let beam: [f64; 4] = [-8.82, 49.79, 1.92, 60.94]
+    let england: [f64; 4] = [-6.5, 49.81, 1.84, 55.85]
+    let britain: [f64; 4] = [-8.74, 54.57, -0.65, 60.9]
+    let lowland: [f64; 4] = [-5.34, 51.28, -2.65, 53.48]
+    let kent: [f64; 4] = [-2.2, 50.53, -1.68, 50.8]
+    let ell = c.ell
+    let op6 = fast_osgb36_op(ell, "OSGB36 to WGS 84 (6)", beam, 2.0, [446.448, -125.157, 542.06, 0.15, 0.247, 0.842, -20.489])
+    let op1 = fast_osgb36_op(ell, "OSGB36 to WGS 84 (1)", beam, 21.0, [375.0, -111.0, 431.0, 0.0, 0.0, 0.0, 0.0])
+    let op2 = fast_osgb36_op(ell, "OSGB36 to WGS 84 (2)", england, 10.0, [371.0, -112.0, 434.0, 0.0, 0.0, 0.0, 0.0])
+    let op3 = fast_osgb36_op(ell, "OSGB36 to WGS 84 (3)", england, 21.0, [371.0, -111.0, 434.0, 0.0, 0.0, 0.0, 0.0])
+    let op4 = fast_osgb36_op(ell, "OSGB36 to WGS 84 (4)", britain, 18.0, [384.0, -111.0, 425.0, 0.0, 0.0, 0.0, 0.0])
+    let op5 = fast_osgb36_op(ell, "OSGB36 to WGS 84 (5)", lowland, 35.0, [370.0, -108.0, 434.0, 0.0, 0.0, 0.0, 0.0])
+    let op8 = fast_osgb36_op(ell, "OSGB36 to WGS 84 (8)", kent, 3.0, [370.936, -108.938, 435.682, 0.0, 0.0, 0.0, 0.0])
+    let ballpark = fast_ballpark_op()
+    let ops: Vec<terrio_crs.datum.DatumOp> = [
+        op6.clone(), op1.clone(), op2.clone(), op3.clone(), op4.clone(), op5.clone(), op8.clone(), ballpark.clone(),
+    ]
+    let grid9 = terrio_crs.datum.DatumOp {
+        name: "OSGB36 to WGS 84 (9)"
+        bounds: [-9.01, 49.75, 2.01, 61.01]
+        accuracy: 1.0
+        offshore: true
+        ballpark: false
+        keeps_height: false
+        has_grid: true
+        steps: [
+            terrio_crs.datum.Step.GridPending {
+                kind: "hgridshift"
+                grids: "uk_os_OSTN15_NTv2_OSGBtoETRS.tif"
+                multiplier: 1.0
+                inv: false
+            },
+        ]
+    }
+    .Some(Crs {
+        name: "OSGB36 / British National Grid"
+        epsg: .Some(27700)
+        datum_code: 6277
+        geog_code: 4277
+        area: .Some([-9.01, 49.75, 2.01, 61.01])
+        params: ProjParams {
+            towgs84: .Some([446.448, -125.157, 542.06, 0.15, 0.247, 0.842, -20.489])
+            ..c.params
+        }
+        ops
+        grid_ops: [grid9, op6, op1, op2, op3, op4, op5, op8, ballpark]
+        ..c
+    })
+}
+
+/// Flat (zero-step) catalog datum operation with explicit bounds and accuracy.
+priv fn fast_flat_op(name: str, bounds: [f64; 4], accuracy: f64) -> terrio_crs.datum.DatumOp {
+    let base = terrio_crs.datum.DatumOp.identity(name)
+    terrio_crs.datum.DatumOp {
+        name: name.clone()
+        bounds
+        accuracy
+        ..base
+    }
+}
+
+/// Horizontal grid-shift catalog operation (`kind=hgridshift`, `mult=1.0`).
+priv fn fast_grid_op(name: str, bounds: [f64; 4], accuracy: f64, grid: str) -> terrio_crs.datum.DatumOp {
+    let base = terrio_crs.datum.DatumOp.identity(name)
+    terrio_crs.datum.DatumOp {
+        name: name.clone()
+        bounds
+        accuracy
+        has_grid: true
+        steps: [
+            terrio_crs.datum.Step.GridPending {
+                kind: "hgridshift"
+                grids: grid.clone()
+                multiplier: 1.0
+                inv: false
+            },
+        ]
+        ..base
+    }
+}
+
+/// Catalog-exact `grid_ops` list for NAD83 / Conus Albers (EPSG:5070), sharing its base op.
+priv fn fast_conus_grid_ops(move base_op: terrio_crs.datum.DatumOp) -> Vec<terrio_crs.datum.DatumOp> {
+    [
+        base_op,
+        fast_grid_op("NAD83 to WGS 84 (38)", [-100.0, 25.83, -93.5, 34.58], 2.0, "us_noaa_ethpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (39)", [-106.66, 28.04, -100.0, 36.5], 2.0, "us_noaa_wthpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (18)", [-87.64, 24.39, -79.97, 31.01], 2.0, "us_noaa_FL.tif"),
+        fast_grid_op("NAD83 to WGS 84 (19)", [-113.0, 41.99, -104.04, 49.01], 2.0, "us_noaa_emhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (41)", [-124.79, 41.98, -116.47, 49.05], 2.0, "us_noaa_WO.tif"),
+        fast_grid_op("NAD83 to WGS 84 (26)", [-90.42, 41.69, -82.12, 48.31], 2.0, "us_noaa_mihpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (6)", [-79.85, 44.99, -57.1, 62.62], 1.5, "ca_nrc_NA83SCRS.tif"),
+        fast_grid_op("NAD83 to WGS 84 (43)", [-124.45, 36.5, -116.54, 42.01], 2.0, "us_noaa_cnhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (48)", [-120.01, 35.0, -114.03, 42.01], 2.0, "us_noaa_nvhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (14)", [-97.24, 43.49, -89.48, 49.39], 2.0, "us_noaa_mnhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (30)", [-109.06, 31.33, -103.0, 37.01], 2.0, "us_noaa_nmhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (32)", [-114.82, 31.33, -109.04, 37.01], 2.0, "us_noaa_azhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (31)", [-79.77, 40.47, -71.77, 45.02], 2.0, "us_noaa_nyhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (54)", [-121.98, 32.53, -114.12, 36.5], 2.0, "us_noaa_cshpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (15)", [-95.78, 35.99, -89.09, 40.62], 2.0, "us_noaa_mohpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (34)", [-103.01, 33.61, -94.43, 37.01], 2.0, "us_noaa_okhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (42)", [-92.89, 42.49, -86.24, 47.31], 2.0, "us_noaa_WI.tif"),
+        fast_grid_op("NAD83 to WGS 84 (16)", [-109.07, 36.99, -102.04, 41.01], 2.0, "us_noaa_cohpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (20)", [-117.24, 41.99, -113.0, 49.01], 2.0, "us_noaa_wmhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (55)", [-84.33, 33.75, -75.4, 36.59], 2.0, "us_noaa_nchpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (44)", [-111.06, 40.99, -104.05, 45.01], 2.0, "us_noaa_wyhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (28)", [-104.06, 39.99, -95.3, 43.01], 2.0, "us_noaa_nbhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (40)", [-83.68, 36.54, -75.16, 39.47], 2.0, "us_noaa_vahpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (50)", [-114.06, 36.99, -109.04, 42.01], 2.0, "us_noaa_uthpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (52)", [-91.52, 36.97, -87.01, 42.51], 2.0, "us_noaa_ilhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (36)", [-104.06, 42.47, -96.43, 45.95], 2.0, "us_noaa_sdhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (23)", [-94.05, 28.85, -88.75, 33.02], 2.0, "us_noaa_lahpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (17)", [-85.61, 30.35, -80.78, 35.01], 2.0, "us_noaa_gahpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (47)", [-102.06, 36.99, -94.58, 40.01], 2.0, "us_noaa_kshpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (22)", [-89.58, 36.49, -81.96, 39.15], 2.0, "us_noaa_kyhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (33)", [-104.05, 45.93, -96.55, 49.01], 2.0, "us_noaa_ndhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (13)", [-96.64, 40.37, -90.14, 43.51], 2.0, "us_noaa_iahpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (21)", [-88.48, 30.14, -84.88, 35.01], 2.0, "us_noaa_alhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (27)", [-91.66, 30.13, -88.09, 35.0], 2.0, "us_noaa_mshpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (12)", [-94.62, 33.0, -89.64, 36.5], 2.0, "us_noaa_arhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (25)", [-71.09, 42.91, -66.88, 47.46], 2.0, "us_noaa_mehpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (51)", [-82.65, 37.2, -77.71, 40.64], 2.0, "us_noaa_wvhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (56)", [-83.36, 31.99, -78.49, 35.22], 2.0, "us_noaa_schpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (49)", [-84.83, 38.4, -80.51, 42.33], 2.0, "us_noaa_ohhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (57)", [-80.52, 39.71, -74.68, 42.52], 2.0, "us_noaa_pahpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (29)", [-73.73, 40.98, -69.86, 45.31], 2.0, "us_noaa_nehpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (37)", [-90.32, 34.98, -81.64, 36.68], 2.0, "us_noaa_TN.tif"),
+        fast_grid_op("NAD83 to WGS 84 (46)", [-88.1, 37.77, -84.78, 41.77], 2.0, "us_noaa_inhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (24)", [-79.49, 37.97, -74.97, 39.85], 2.0, "us_noaa_MD.tif"),
+        fast_grid_op("NAD83 to WGS 84 (53)", [-75.57, 38.78, -73.88, 41.36], 2.0, "us_noaa_njhpgn.tif"),
+        fast_grid_op("NAD83 to WGS 84 (8)", [-120.0, 48.99, -109.98, 60.0], 1.5, "ca_nrc_ABCSRSV4.tif"),
+        fast_grid_op("NAD83 to WGS 84 (7)", [-110.0, 49.0, -101.34, 60.01], 1.5, "ca_nrc_SK83-98.tif"),
+    ]
+}
+
 /// Fast-path construction for everyday EPSG codes (avoids decompressing the 2.9 MB table in tight loops/VM).
+///
+/// Every code handled here matches `Crs.from_epsg_with_catalog` field by field (name, codes, axes,
+/// dynamic/3D flags, area of use, operations, and grid operations; EPSG:27700 additionally keeps
+/// its convenience `params.towgs84` for PROJ4 export). Codes with large per-zone operation lists
+/// (NAD27, NAD83, GDA2020, EPSG:3978, and EPSG:25838) return `.None` so the catalog supplies
+/// their exact definitions. Note: `27700` and `5070` rebuild their catalog op/grid-op vectors on
+/// each call (far cheaper than decompressing the catalog and within the VM memory budget; callers
+/// in hot loops can reuse the returned `Crs`).
 priv fn from_epsg_fast(code: u32) -> Option<Crs> fails { terrio_crs.proj.CrsError } {
     if code >= 32601 && code <= 32660 {
         let zone = code - 32600
-        let c = Crs.from_proj("+proj=utm +zone=$zone +datum=WGS84 +units=m")?
-        return .Some(Crs { name: "WGS 84 / UTM zone ${zone}N", epsg: .Some(code), datum_code: 6326, geog_code: 4326, ..c })
+        let c = Crs.from_proj("+proj=utm +zone=$zone +units=m +a=6378137.0 +rf=298.257223563")?
+        return .Some(Crs {
+            name: "WGS 84 / UTM zone ${zone}N"
+            epsg: .Some(code)
+            datum_code: 6326
+            geog_code: 4326
+            is_dynamic: true
+            area: fast_utm_area(zone, false)
+            ops: [fast_wgs84_op()]
+            ..c
+        })
     }
     if code >= 32701 && code <= 32760 {
         let zone = code - 32700
-        let c = Crs.from_proj("+proj=utm +zone=$zone +south +datum=WGS84 +units=m")?
-        return .Some(Crs { name: "WGS 84 / UTM zone ${zone}S", epsg: .Some(code), datum_code: 6326, geog_code: 4326, ..c })
+        let c = Crs.from_proj("+proj=utm +zone=$zone +south +units=m +a=6378137.0 +rf=298.257223563")?
+        return .Some(Crs {
+            name: "WGS 84 / UTM zone ${zone}S"
+            epsg: .Some(code)
+            datum_code: 6326
+            geog_code: 4326
+            is_dynamic: true
+            area: fast_utm_area(zone, true)
+            ops: [fast_wgs84_op()]
+            ..c
+        })
+    }
+    if code >= 25828 && code <= 25837 {
+        let zone = code - 25800
+        let c = Crs.from_proj("+proj=utm +zone=$zone +ellps=GRS80 +units=m")?
+        return .Some(Crs {
+            name: "ETRS89 / UTM zone ${zone}N"
+            epsg: .Some(code)
+            datum_code: 6258
+            geog_code: 4258
+            is_dynamic: true
+            area: fast_etrs89_utm_area(zone)
+            ops: [fast_etrs89_op()]
+            ..c
+        })
     }
     match code {
         4326 => {
-            let c = Crs.from_proj("+proj=longlat +datum=WGS84")?
-            .Some(Crs { name: "WGS 84", epsg: .Some(4326), datum_code: 6326, geog_code: 4326, north_east_axes: true, ..c })
-        }
-        3857 => {
-            let c = Crs.from_proj("+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m")?
-            .Some(Crs { name: "WGS 84 / Pseudo-Mercator", epsg: .Some(3857), datum_code: 6326, geog_code: 4326, ..c })
-        }
-        5070 => {
-            let c = Crs.from_proj("+proj=aea +lat_0=23 +lon_0=-96 +lat_1=29.5 +lat_2=45.5 +x_0=0 +y_0=0 +datum=NAD83 +units=m")?
+            let c = Crs.from_proj("+proj=longlat +a=6378137.0 +rf=298.257223563")?
             .Some(Crs {
-                name: "NAD83 / Conus Albers"
-                epsg: .Some(5070)
-                datum_code: 6269
-                geog_code: 4269
-                ops: [terrio_crs.datum.DatumOp.identity("NAD83 to WGS 84 (1)")]
+                name: "WGS 84"
+                epsg: .Some(4326)
+                datum_code: 6326
+                geog_code: 4326
+                north_east_axes: true
+                is_dynamic: true
+                area: .Some([-180.0, -90.0, 180.0, 90.0])
+                ops: [fast_wgs84_op()]
+                ..c
+            })
+        }
+        3857 | 900913 => {
+            let c = Crs.from_proj("+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m")?
+            .Some(Crs {
+                name: "WGS 84 / Pseudo-Mercator"
+                epsg: .Some(3857)
+                datum_code: 6326
+                geog_code: 4326
+                is_dynamic: true
+                area: .Some([-180.0, -85.06, 180.0, 85.06])
+                ops: [fast_wgs84_op()]
                 ..c
             })
         }
         2154 => {
             let c = Crs.from_proj("+proj=lcc +lat_0=46.5 +lon_0=3 +lat_1=49 +lat_2=44 +x_0=700000 +y_0=6600000 +ellps=GRS80 +units=m")?
             .Some(Crs {
-                name: "RGF93 v1 / Lambert-93"
+                name: "ETRS89-FRA [RGF93 v1] / Lambert-93"
                 epsg: .Some(2154)
                 datum_code: 6171
                 geog_code: 4171
-                ops: [terrio_crs.datum.DatumOp.identity("RGF93 v1 to WGS 84 (1)")]
+                area: .Some([-9.86, 41.15, 10.38, 51.56])
+                ops: [terrio_crs.datum.DatumOp {
+                    name: "ETRS89-FRA [RGF93 v1] to WGS 84 (1)"
+                    bounds: [-9.86, 41.15, 10.38, 51.56]
+                    accuracy: 1.0
+                    ..terrio_crs.datum.DatumOp.identity("ETRS89-FRA [RGF93 v1] to WGS 84 (1)")
+                }]
                 ..c
             })
         }
-        27700 => {
-            let c = Crs.from_proj("+proj=tmerc +lat_0=49 +lon_0=-2 +k=0.9996012717 +x_0=400000 +y_0=-100000 +ellps=airy +units=m")?
-            let h = terrio_crs.datum.Helmert.from_towgs84(446.448, -125.157, 542.06, 0.15, 0.247, 0.842, -20.489)
-            let base_op = terrio_crs.datum.DatumOp.from_towgs84(c.ell, h)
-            let osgb_op = terrio_crs.datum.DatumOp {
-                name: "OSGB36 to WGS 84 (6)"
-                bounds: [-8.82, 49.79, 1.92, 60.94]
-                accuracy: 2.0
-                keeps_height: true
-                ..base_op
-            }
-            let osgb_params = ProjParams {
-                towgs84: .Some([446.448, -125.157, 542.06, 0.15, 0.247, 0.842, -20.489])
-                ..c.params
-            }
+        4258 => {
+            let c = Crs.from_proj("+proj=longlat +ellps=GRS80")?
             .Some(Crs {
-                name: "OSGB36 / British National Grid"
-                epsg: .Some(27700)
-                params: osgb_params
-                datum_code: 6277
-                geog_code: 4277
-                ops: [osgb_op]
+                name: "ETRS89"
+                epsg: .Some(4258)
+                datum_code: 6258
+                geog_code: 4258
+                north_east_axes: true
+                is_dynamic: true
+                area: .Some([-16.1, 33.26, 38.0, 84.73])
+                ops: [fast_etrs89_op()]
                 ..c
             })
         }
+        2193 => {
+            let c = Crs.from_proj("+proj=tmerc +lat_0=0 +lon_0=173 +k=0.9996 +x_0=1600000 +y_0=10000000 +ellps=GRS80 +units=m")?
+            .Some(Crs {
+                name: "NZGD2000 / New Zealand Transverse Mercator 2000"
+                epsg: .Some(2193)
+                datum_code: 6167
+                geog_code: 4167
+                area: .Some([166.37, -47.33, 178.63, -34.1])
+                ops: [terrio_crs.datum.DatumOp {
+                    name: "NZGD2000 to WGS 84 (1)"
+                    bounds: [160.6, -55.95, -171.2, -25.88]
+                    accuracy: 1.0
+                    ..terrio_crs.datum.DatumOp.identity("NZGD2000 to WGS 84 (1)")
+                }]
+                ..c
+            })
+        }
+        3006 => {
+            let c = Crs.from_proj("+proj=utm +zone=33 +ellps=GRS80 +units=m")?
+            .Some(Crs {
+                name: "ETRS89-SWE [SWEREF 99 TM]"
+                epsg: .Some(3006)
+                datum_code: 6619
+                geog_code: 4619
+                area: .Some([10.03, 54.96, 24.17, 69.07])
+                ops: [terrio_crs.datum.DatumOp {
+                    name: "ETRS89-SWE [SWEREF 99] to WGS 84 (1)"
+                    bounds: [10.03, 54.96, 24.17, 69.07]
+                    accuracy: 1.0
+                    ..terrio_crs.datum.DatumOp.identity("ETRS89-SWE [SWEREF 99] to WGS 84 (1)")
+                }]
+                ..c
+            })
+        }
+        3035 => {
+            let c = Crs.from_proj("+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 +ellps=GRS80 +units=m")?
+            .Some(Crs {
+                name: "ETRS89-extended / LAEA Europe"
+                epsg: .Some(3035)
+                datum_code: 6258
+                geog_code: 4258
+                is_dynamic: true
+                area: .Some([-35.58, 24.6, 44.83, 84.73])
+                ops: [fast_etrs89_op(), fast_ballpark_op()]
+                ..c
+            })
+        }
+        5070 => {
+            let c = Crs.from_proj("+proj=aea +lat_0=23 +lon_0=-96 +lat_1=29.5 +lat_2=45.5 +x_0=0 +y_0=0 +units=m +a=6378137.0 +rf=298.257222101")?
+            let base_op = fast_flat_op("NAD83 to WGS 84 (1)", [-172.54, 23.81, -47.74, 86.46], 4.0)
+            .Some(Crs {
+                name: "NAD83 / Conus Albers"
+                epsg: .Some(5070)
+                datum_code: 6269
+                geog_code: 4269
+                area: .Some([-124.79, 24.41, -66.91, 49.38])
+                ops: [base_op.clone()]
+                grid_ops: fast_conus_grid_ops(move base_op)
+                ..c
+            })
+        }
+        27700 => fast_osgb36_bng()?
         _ => .None
     }
 }
@@ -1190,7 +1530,7 @@ priv fn classify_spec(raw: str) -> ParsedSpec fails { terrio_crs.proj.CrsError }
     }
     match lower {
         "wgs84" => .Epsg { code: 4326, force_xy: false }
-        "crs84" | "ogc:crs84" => .Epsg { code: 4326, force_xy: true }
+        "crs84" | "crs:84" | "ogc:crs84" => .Epsg { code: 4326, force_xy: true }
         "nad83" => .Epsg { code: 4269, force_xy: false }
         "etrs89" => .Epsg { code: 4258, force_xy: false }
         "nad27" => .Epsg { code: 4267, force_xy: false }
